@@ -1,0 +1,4 @@
+py65 reference: the minimal package needed to run py65s 6502 core, assembler and
+disassembler.
+Upstream https://github.com/mnaberez/py65 commit f857233 (2026-10-29), unchanged files.
+BSD-3-Clause, see LICENSE.txt. Used by tools/ (generator, oracles); never compiled into r65.

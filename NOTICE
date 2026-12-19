@@ -1,0 +1,51 @@
+r65 is licensed under the GNU General Public License, version 2 or (at your option) any
+later version (see COPYING). It contains work derived from the following projects.
+
+py65 (BSD-3-Clause)
+  Copyright (c) 2008-2026, Mike Naberezny and contributors.
+  https://github.com/mnaberez/py65
+  src/lib.rs, src/dispatch.rs, src/tables.rs and python/ port py65's 6502 core
+  (py65/devices/mpu6502.py); src/assembler.rs, src/disassembler.rs and src/addressing.rs
+  port py65/assembler.py, py65/disassembler.py and py65/utils/addressing.py; reference/
+  holds an unchanged copy of all of them. Licence text:
+  LICENSE-py65 and reference/LICENSE.txt.
+
+VICE 3.10 (GPL-2.0-or-later)
+  Copyright (C) the VICE team. https://vice-emu.sourceforge.io/
+  src/vicdraw.rs   vicii-draw-cycle.c (Daniel Kahlin)
+  src/c64.rs       parts: x64sc's bus timing (c64cpusc.c, Hannu Nuotio), the C64C glue
+                   logic (c64gluelogic.c, Hannu Nuotio), the RAM under the CPU port
+                   (c64mem.c: Andreas Boose, Ettore Perazzoli, Marco van den Heuvel),
+                   the VIC's fetches and cycle table (vicii-cycle.c,
+                   vicii-fetch.c, vicii-phi1.c, vicii-chip-model.c: Hannu Nuotio, Daniel
+                   Kahlin, Andreas Boose, Ettore Perazzoli), the CIAs' time-of-day clocks
+                   (ciacore.c: Andre Fachat, Ettore Perazzoli, Andreas Boose, Alexander
+                   Bluhm, Olaf Seibert)
+  src/via.rs       viacore.c (Andre Fachat, Andreas Boose, Olaf Seibert)
+  src/drive1541.rs drive.c, drivecpu.c, drivesync.c, rotation.c,
+                   via1d1541.c, via2d.c, iecbus.c, c64cia2.c (Andreas Boose,
+                   Daniel Sladic, Ettore Perazzoli, Andre Fachat, Teemu Rantanen, Istvan
+                   Fabian, Peter Rittwage, Marco van den Heuvel)
+  src/gcr.rs       gcr.c, fsimage-dxx.c (Andreas Boose, Daniel Sladic,
+                   Kajtar Zsolt)
+  src/psid.rs      psid.c and the PSID driver psiddrv.a65 (Dag Lem)
+  src/vicerand.rs  lib.c's random number generator (Andreas Boose, Marco van den Heuvel)
+                   and ram.c's power-up RAM pattern (Andreas Matthies)
+  src/colorram.rs  vicii-colorram.h, the colour RAM power-up table (Marco van den Heuvel;
+                   colour RAM data provided by William McCabe)
+
+reSID 1.0 as included in VICE 3.10 (GPL-2.0-or-later)
+  Copyright (C) 2010 Dag Lem.
+  src/sidsound.rs  filter8580new, dac, extfilt, voice, spline, sid (analogue side,
+                   resampler)
+  src/sid.rs       the envelope generator (envelope.cc)
+  src/resid/       the sampled combined-waveform tables, copied unchanged
+
+Each of these files carries a notice that it was modified (translated from C/C++ to Rust
+and adapted to r65's machine model) and when, as GPL-2.0 section 2(a) asks.
+
+Test data fetched at test time (not included): Klaus Dormann's 6502 functional test
+(GPL-3.0), Wolfgang Lorenz's C64 test suite (from VICE's repository), Tom Harte's 6502
+single-step tests (MIT).
+
+The CIA model follows Wolfgang Lorenz's description of the chip's delay stages.

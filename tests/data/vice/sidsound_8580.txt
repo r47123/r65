@@ -1,0 +1,26 @@
+# VICE 3.10: x64sc -console -default -seed 1 -sound -sounddev wav -soundarg OUT.wav -soundrate 44100
+#   -autostartprgmode 1 +autostart-delay-random -limitcycles 5000000 -autostart sidsound.prg (not in warp mode)
+# VICE's wav begins with r65's sample `first`; then FNV-1a 64 of each 4410 samples (16-bit little-endian)
+first 132295
+samples 91488
+block 0 a832dad6c1c1af77
+block 4410 dcc7c4c92aaf98cc
+block 8820 3148849027e1f165
+block 13230 d1889b22cdb52866
+block 17640 cbff3dc2cc57233a
+block 22050 6d79d43e856bfbd4
+block 26460 c7aabd4fd7f5cec1
+block 30870 a86d8ea870d4ed47
+block 35280 caa98254bb484034
+block 39690 1ff1607d8ee4e129
+block 44100 f8fa84674fe58301
+block 48510 4e2696e8a11f6f41
+block 52920 24e924dda73aaac9
+block 57330 f5429a72cde6caf1
+block 61740 098163ecd4d7fd2d
+block 66150 8d50c13f52ae92f0
+block 70560 f164e6d4b747c122
+block 74970 539390369d291cb8
+block 79380 2dba65d377de8569
+block 83790 797a93da2bdcb521
+block 88200 5c8e285591b71293

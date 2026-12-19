@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Compare the whole C64 with VICE, and find the first instruction at which they part.
+
+    python3 -I tools/vice-diff.py PROGRAM [--at K | --find [--from K0] [--cycles C]]
+                                  [--seed N] [--disk D64] [--keep DIR]
+                                  [--vice-args "..."] [--c64run-args "..."]
+
+PROGRAM is a .prg (or a .d64, started from its first file); both machines start it the
+same way (`x64sc -autostartprgmode 1 +autostart-delay-random`, c64run's default).
+
+--at K stops VICE after K instructions (counted from power-on) and runs c64run to the
+clock VICE stopped at, then compares: the instruction count, the clock, PC, A, X, Y, SP,
+the flags, all 64 KB of RAM (under the ROMs and I/O too), the colour RAM and the VIC's
+registers. With the same --seed in both (default 1, VICE's -seed) the power-on RAM is the
+same byte for byte, so uninitialised memory compares too.
+
+--find bisects between K0 (default: the instruction at which the program starts; c64run
+cannot stop before that) and the instruction c64run reaches at --cycles C (default
+30,000,000): it prints the last instruction at which the two machines agree and the first
+at which they do not, with what differs. Machines can part and come together again (a
+poll loop that sees an event one pass later), so it first probes --scan N evenly spaced
+points (default 8) and bisects below the first that differs; a difference that opens and
+closes between two scan points is missed (more points, or --from/--cycles, narrow it).
+Each probe runs VICE (twice, side by side) and c64run from power-on: a few seconds.
+
+VICE runs without a drive unless --disk is given (then both have a 1541 with that disk),
+and with its SID clocked (a wav device writing to /dev/null): without a sound device VICE
+does not run its SID, and $D41B/$D41C read stale values. Needs x64sc (VICE 3.10).
+--keep DIR keeps both machines' dumps of the last probe.
+"""
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+C64RUN = os.path.join(HERE, "target", "release", "c64run")
+VIC_REGS = 0x2F
+
+
+def vice_args(a):
+    v = ["x64sc", "-console", "-default", "-warp", "-jamaction", "1",
+         "-autostartprgmode", "1", "+autostart-delay-random", "-seed", str(a.seed),
+         "-sound", "-sounddev", "wav", "-soundarg", "/dev/null", "-soundwarpmode", "1"]
+    v += ["-8", a.disk] if a.disk else ["-drive8type", "0"]
+    return v + shlex.split(a.vice_args)
+
+
+def c64run_args(a):
+    c = ["--seed", str(a.seed)]
+    if a.disk:
+        c += ["--disk", a.disk]
+    return c + shlex.split(a.c64run_args)
+
+
+def vice_at(a, k, d):
+    """VICE stopped before its instruction k + 1: registers, clock, RAM, colour RAM, VIC.
+
+    A checkpoint's commands cannot switch the monitor's bank (only a bank set before
+    the run counts), so two VICE runs go side by side: one saves RAM (under the ROMs and
+    I/O too), the other the I/O bank, from which colour RAM and the VIC are taken."""
+    os.makedirs(d, exist_ok=True)
+    runs = {}
+    for bank in ("ram", "io"):
+        out, log, cf = (os.path.join(d, f"vice_{bank}{x}") for x in (".bin", "_mon.log", "_cmds"))
+        for f in (out, log):
+            if os.path.exists(f):
+                os.remove(f)
+        cmds = [f"bank {bank}"]
+        for i, c in enumerate([f'bsave \\"{out}\\" 0 0 ffff', "delete"], 1):
+            cmds += ["trace exec 0 ffff", f"ignore {i} {k:x}", f'command {i} "{c}"']
+        with open(cf, "w") as f:
+            f.write("\n".join(cmds) + "\n")
+        args = vice_args(a) + ["-moncommands", cf, "-monlog", "-monlogname", log,
+                               "-limitcycles", str(a.vice_limit), "-autostart", a.program]
+        runs[bank] = (subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL), out, log)
+    for p, _, _ in runs.values():
+        try:
+            p.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return None
+    if not all(os.path.exists(f) for _, f, _ in runs.values()):
+        return None
+    text = open(runs["ram"][2], encoding="latin-1").read()
+    # the checkpoint's hit (the monitor's start-up stop at $FCE2 prints a line too)
+    m = re.search(r"^#\d+ \(Trace [^\n]*\n\.C:([0-9a-f]{4})\s+(.*?)\s+-\s+A:(\w\w) X:(\w\w) Y:(\w\w) "
+                  r"SP:(\w\w) ([NV\-.BDIZC]{8})\s+(\d+)", text, re.M)
+    if not m:
+        return None
+    flags = sum(1 << (7 - i) for i, ch in enumerate(m.group(7)) if ch != ".")
+    io = open(runs["io"][1], "rb").read()
+    return {"k": k, "clock": int(m.group(8)), "pc": int(m.group(1), 16), "insn": m.group(2).strip(),
+            "a": int(m.group(3), 16), "x": int(m.group(4), 16), "y": int(m.group(5), 16),
+            "sp": int(m.group(6), 16), "p": flags, "ram": open(runs["ram"][1], "rb").read(),
+            "color": io[0xD800:0xDC00], "vic": io[0xD000:0xD000 + VIC_REGS]}
+
+
+def c64run_at(a, clock, d):
+    os.makedirs(d, exist_ok=True)
+    ram = os.path.join(d, "c64run_ram.bin")
+    if os.path.exists(ram):
+        os.remove(ram)
+    args = [C64RUN, a.program, "--cycles", str(clock), "--ram", ram,
+            "--peek", "0xd800:1024", "--peek", f"0xd000:{VIC_REGS}"] + c64run_args(a)
+    out = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=600)
+    text = out.stdout + out.stderr
+    m = re.search(r"^ran (\d+) cycles .*?; (\d+) instructions", text, re.M)
+    c = re.search(r"cpu: Mpu \{ a: (\d+), x: (\d+), y: (\d+), sp: (\d+), p: (\d+), pc: (\d+)", text)
+    if not m or not c or not os.path.exists(ram):
+        sys.exit("c64run gave no state: " + (text.strip().splitlines() or ["(no output)"])[-1])
+    peeks = dict(re.findall(r"^peek \$(\w{4}): ([0-9a-f ]+)$", text, re.M))
+    a_, x, y, sp, p, pc = map(int, c.groups())
+    st = re.search(r"started after (\d+) cycles", text)
+    return {"started": int(st.group(1)) if st else None, "k": int(m.group(2)), "clock": int(m.group(1)), "pc": pc, "a": a_, "x": x, "y": y,
+            "sp": sp, "p": p, "ram": open(ram, "rb").read(),
+            "color": bytes.fromhex(peeks["d800"]), "vic": bytes.fromhex(peeks["d000"])}
+
+
+def differences(v, r):
+    """What differs between VICE's state and c64run's, as lines (empty = the same)."""
+    out = []
+    for key, what in (("k", "instructions"), ("clock", "clock")):
+        if v[key] != r[key]:
+            out.append(f"{what}: VICE {v[key]:,}, c64run {r[key]:,}")
+    regs = [f"{n} ${v[n]:0{w}x}/${r[n]:0{w}x}" for n, w in (("pc", 4), ("a", 2), ("x", 2), ("y", 2), ("sp", 2))
+            if v[n] != r[n]]
+    if (v["p"] ^ r["p"]) & 0xCF:   # N V D I Z C (B and bit 5 are not flags in the register)
+        regs.append(f"flags ${v['p']:02x}/${r['p'] & 0xff:02x}")
+    if regs:
+        out.append("registers (VICE/c64run): " + ", ".join(regs))
+    for key, base, mask, what in (("ram", 0, 0xFF, "RAM"), ("color", 0xD800, 0x0F, "colour RAM"),
+                                  ("vic", 0xD000, 0xFF, "VIC registers")):
+        diff = [i for i, (x, y) in enumerate(zip(v[key], r[key])) if (x ^ y) & mask]
+        if diff:
+            show = ", ".join(f"${base + i:04x} {v[key][i] & mask:02x}/{r[key][i] & mask:02x}" for i in diff[:12])
+            out.append(f"{what}: {len(diff)} bytes differ (VICE/c64run): {show}" + (" ..." if len(diff) > 12 else ""))
+    return out
+
+
+def probe(a, k, d):
+    v = vice_at(a, k, d)
+    if v is None:
+        sys.exit(f"VICE did not reach instruction {k:,} within {a.vice_limit:,} cycles")
+    r = c64run_at(a, v["clock"], d)
+    return v, r, differences(v, r)
+
+
+def describe(v):
+    return (f"instruction {v['k']:,} at clock {v['clock']:,}: PC ${v['pc']:04x} ({v['insn']}), "
+            f"A ${v['a']:02x} X ${v['x']:02x} Y ${v['y']:02x} SP ${v['sp']:02x}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("program")
+    ap.add_argument("--at", type=int, metavar="K")
+    ap.add_argument("--find", action="store_true")
+    ap.add_argument("--from", dest="k0", type=int, metavar="K0")
+    ap.add_argument("--cycles", type=int, default=30_000_000)
+    ap.add_argument("--scan", type=int, default=8, metavar="N")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--disk")
+    ap.add_argument("--keep")
+    ap.add_argument("--vice-args", default="")
+    ap.add_argument("--c64run-args", default="")
+    a = ap.parse_args()
+    if (a.at is None) == (not a.find):
+        ap.error("give --at K or --find")
+    a.program = os.path.abspath(a.program)
+    if a.disk:
+        a.disk = os.path.abspath(a.disk)
+    subprocess.run(["cargo", "build", "--release", "-q", "--bin", "c64run"], cwd=HERE, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        d = os.path.abspath(a.keep) if a.keep else tmp
+        os.makedirs(d, exist_ok=True)
+        if a.at is not None:
+            a.vice_limit = max(a.cycles, 1) * 4   # generous: VICE stops at K anyway
+            v, r, diff = probe(a, a.at, d)
+            print(describe(v))
+            print("\n".join(diff) if diff else "identical")
+            return 1 if diff else 0
+        a.vice_limit = a.cycles + 1_000_000
+        end = c64run_at(a, a.cycles, d)
+        hi = end["k"]
+        lo = a.k0 if a.k0 is not None else c64run_at(a, end["started"] + 1, d)["k"]
+        _, _, dl = probe(a, lo, d)
+        if dl:
+            print(f"already different at instruction {lo:,} (--from):\n" + "\n".join(dl))
+            return 1
+        first = lo
+        points = sorted({lo + (hi - lo) * i // a.scan for i in range(1, a.scan)} | {hi})
+        for i, k in enumerate(points, 1):
+            v, _, dk = probe(a, k, d)
+            print(f"  scan {i}/{len(points)}: instruction {k:,} (clock {v['clock']:,}) "
+                  f"{'differs' if dk else 'agrees'}", flush=True)
+            if dk:
+                hi = k
+                break
+            lo = k
+        else:
+            print(f"identical at all {len(points)} points from instruction {first:,} to {hi:,} "
+                  f"(clock {v['clock']:,})")
+            return 0
+        n = 0
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            n += 1
+            _, _, dm = probe(a, mid, d)
+            print(f"  probe {n}: instruction {mid:,} {'differs' if dm else 'agrees'}", flush=True)
+            if dm:
+                hi = mid
+            else:
+                lo = mid
+        v0, _, _ = probe(a, lo, os.path.join(d, "last_agreeing"))
+        v1, _, d1 = probe(a, hi, d)
+        print("last agreeing:", describe(v0))
+        print("first differing:", describe(v1))
+        print("\n".join(d1))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
