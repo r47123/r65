@@ -318,6 +318,7 @@ const MIXER: [usize; 9] = [
 ];
 
 /// One chip's tables (reSID's `model_filter_t` plus the model-wide statics it needs).
+#[derive(Clone)]
 pub struct Tables {
     kvddt: i32,
     voice_scale_s14: i32,
@@ -590,9 +591,22 @@ impl Tables {
 /// one per voice and cycle. VICE's are macOS's `rand()` (Park-Miller, seed 1) from the
 /// `skip`-th call on.
 pub fn noise_table(skip: u64) -> Vec<i32> {
-    let mut x: u64 = 1;
+    noise_table_seeded(1, skip)
+}
+
+/// `noise_table` after `srand(seed)`, as VICE's `-seed N` calls it: macOS's `rand()`
+/// (Schrage's Park-Miller, the seed taken as an `unsigned int`, 0 as 123459876).
+pub fn noise_table_seeded(seed: u64, skip: u64) -> Vec<i32> {
+    let mut x = seed as u32 as i64;
     let mut next = || {
-        x = x * 16807 % 0x7fff_ffff;
+        if x == 0 {
+            x = 123_459_876;
+        }
+        let (hi, lo) = (x / 127_773, x % 127_773);
+        x = 16_807 * lo - 2_836 * hi;
+        if x < 0 {
+            x += 0x7fff_ffff;
+        }
         x as i32
     };
     for _ in 0..skip {
@@ -602,6 +616,7 @@ pub fn noise_table(skip: u64) -> Vec<i32> {
 }
 
 /// The filter and mixer. Register writes go through `write`.
+#[derive(Clone)]
 pub struct Filter {
     t: &'static Tables,
     model: Model,
@@ -610,8 +625,11 @@ pub struct Filter {
     filt: u8,
     mode: u8,
     vol: usize,
-    /// `Some(v)`: the sound uses this volume whatever $D418 says (`--mute d`).
+    /// `Some(v)`: the sound uses this volume (its low nibble) whatever $D418 says (`--mute
+    /// d`); `set_fixed_volume` applies it at once, a change here at the next $D418 write.
     pub fixed_volume: Option<u8>,
+    /// $D418's volume as last written.
+    vol_reg: u8,
     voice_mask: u8,
     sum: u8,
     mix: u8,
@@ -637,7 +655,11 @@ pub struct Filter {
 impl Filter {
     /// As VICE sets it up: the chip, voices 1-3 connected (EXT IN not), no input, the
     /// filter on, its bias (6581 500 mV, 8580 0 mV, VICE's defaults).
+    ///
+    /// # Panics
+    /// Unless `noise` has 1024 values (`noise_table`).
     pub fn new(model: Model, noise: Vec<i32>) -> Filter {
+        assert_eq!(noise.len(), 1024, "the filter noise is 1024 values");
         let t = Tables::get(model);
         let mut f = Filter {
             t,
@@ -648,6 +670,7 @@ impl Filter {
             mode: 0,
             vol: 0,
             fixed_volume: None,
+            vol_reg: 0,
             voice_mask: 0xf0 | 0x07,
             sum: 0,
             mix: 0,
@@ -701,6 +724,13 @@ impl Filter {
         }
     }
 
+    /// Keep the volume at `v` (low nibble) whatever $D418 says, from now on (None: $D418's
+    /// again); the filter mode and routing stay as they are.
+    pub fn set_fixed_volume(&mut self, v: Option<u8>) {
+        self.fixed_volume = v.map(|v| v & 0x0f);
+        self.vol = self.fixed_volume.unwrap_or(self.vol_reg) as usize;
+    }
+
     /// Which voices reach the filter and mixer (bits 0-2 = voices 1-3, bit 3 = EXT IN):
     /// reSID's `set_voice_mask`, how VICE mutes a voice.
     pub fn set_voice_mask(&mut self, mask: u8) {
@@ -732,7 +762,8 @@ impl Filter {
             0x18 => {
                 self.mode = v & 0xf0;
                 self.set_sum_mix();
-                self.vol = self.fixed_volume.unwrap_or(v & 0x0f) as usize;
+                self.vol_reg = v & 0x0f;
+                self.vol = (self.fixed_volume.unwrap_or(v) & 0x0f) as usize;
             }
             _ => {}
         }
@@ -847,7 +878,7 @@ impl Filter {
 // The C64's output stage (extfilt.{h,cc})
 
 /// Low-pass (R = 10 kOhm, C = 1000 pF) and high-pass (1 kOhm, 10 uF) of the C64 board.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ExternalFilter {
     vlp: i32,
     vhp: i32,
@@ -897,6 +928,7 @@ fn clip(x: i32) -> i16 {
 }
 
 /// reSID's FIR resampler from the chip's clock to `rate` samples per second.
+#[derive(Clone)]
 pub struct Resampler {
     cycles_per_sample: i32,
     sample_offset: i32,

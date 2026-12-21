@@ -3,6 +3,8 @@
 //! Without it the test says so and passes (so `cargo test` works offline), unless
 //! R65_REQUIRE_KLAUS=1. Any other read error fails.
 
+mod common;
+
 use r65::Mpu;
 
 pub const SUCCESS: u16 = 0x3469;
@@ -13,7 +15,7 @@ fn klaus_functional_test_passes() {
     let image = match std::fs::read(path) {
         Ok(image) => image,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var("R65_REQUIRE_KLAUS").is_err() => {
-            eprintln!("SKIPPED: {path} missing, run tools/fetch-testdata.sh (R65_REQUIRE_KLAUS=1 makes this fail)");
+            common::skipped(&format!("{path} missing, run tools/fetch-testdata.sh (R65_REQUIRE_KLAUS=1 makes this fail)"));
             return;
         }
         Err(e) => panic!("{path}: {e}"),

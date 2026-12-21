@@ -1,22 +1,15 @@
 //! `.sid` tunes started with VICE's PSID driver (`r65::psid`): the song number INIT gets,
 //! how often PLAY runs (raster: once per PAL frame, CIA: the 60 Hz timer), the memory
 //! map ($01) for a tune under the KERNAL, an RSID that installs its own interrupt.
-use r65::c64::{C64, Roms};
+
+mod common;
+use r65::c64::C64;
 use r65::psid::Psid;
 
 fn machine() -> Option<C64> {
-    match Roms::find() {
-        Ok(roms) => {
-            let mut m = C64::new(roms);
-            m.cpu.real_chip = true;
-            Some(m)
-        }
-        Err(e) if std::env::var_os("R65_REQUIRE_ROMS").is_none() => {
-            eprintln!("SKIPPED: {e} (R65_REQUIRE_ROMS=1 makes this fail)");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
+    let mut m = C64::new(common::roms()?);
+    m.cpu.real_chip = true;
+    Some(m)
 }
 
 fn file(magic: &[u8; 4], load: u16, play: u16, songs: u16, speed: u32, code: &[u8]) -> Vec<u8> {

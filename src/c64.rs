@@ -5,7 +5,9 @@
 //! RAM under the CPU port of `c64mem.c`, and the VIC's fetches of `vicii-cycle.c`,
 //! `vicii-fetch.c` and `vicii-phi1.c` (Hannu Nuotio, Daniel Kahlin, Andreas Boose, Ettore
 //! Perazzoli), the time-of-day clocks of `ciacore.c` (Andre Fachat, Ettore Perazzoli, Andreas
-//! Boose, Alexander Bluhm, Olaf Seibert).
+//! Boose, Alexander Bluhm, Olaf Seibert), the disk autostart of `autostart.c` (Teemu
+//! Rantanen, Ettore Perazzoli, Andre Fachat, Andreas Boose, Thomas Bretz, groepaz) and the
+//! keyboard queue of `kbdbuf.c` (Ettore Perazzoli, Andre Fachat, Andreas Boose).
 //!
 //! What it has: 64 KB RAM, ROM/IO banking through $00/$01 (a write there stores the
 //! VIC's byte of that cycle into the RAM under the port), the real KERNAL/BASIC/character
@@ -67,6 +69,9 @@ use std::path::Path;
 pub const CYCLES_PER_LINE: u64 = 63;
 pub const LINES_PER_FRAME: u16 = 312;
 pub const CYCLES_PER_FRAME: u64 = CYCLES_PER_LINE * LINES_PER_FRAME as u64;
+/// The clock before which typed keys stay queued: one second, VICE's wait for the KERNAL
+/// to set up its keyboard buffer (`kbdbuf_init`, `KBDBUF_ALARM_DELAY`).
+pub const KEYS_FROM: u64 = 985_248;
 /// VICE's autostart waits this long (3 s of C64 time) before it injects a program.
 pub const VICE_AUTOSTART_DELAY: u64 = 2_955_744;
 /// PAL CPU clock.
@@ -95,18 +100,49 @@ impl Roms {
             .map_err(std::io::Error::other)
     }
 
-    /// `$R65_C64_ROMS`, else the Homebrew VICE install.
+    /// `$R65_C64_ROMS` (a folder), else a VICE install (`vice_dirs`, its `C64` folder).
     pub fn find() -> std::io::Result<Self> {
-        if let Ok(d) = std::env::var("R65_C64_ROMS") {
-            return Self::from_dir(Path::new(&d));
+        if let Some(d) = std::env::var_os("R65_C64_ROMS") {
+            let d = Path::new(&d);
+            return Self::from_dir(d)
+                .map_err(|e| std::io::Error::other(format!("R65_C64_ROMS={}: {e} ({ROM_FILES})", d.display())));
         }
-        for d in ["/opt/homebrew/opt/vice/share/vice/C64", "/usr/local/opt/vice/share/vice/C64", "/usr/share/vice/C64"] {
-            if let Ok(r) = Self::from_dir(Path::new(d)) {
+        let dirs = vice_dirs("C64");
+        for d in &dirs {
+            if let Ok(r) = Self::from_dir(d) {
                 return Ok(r);
             }
         }
-        Err(std::io::Error::other("C64 ROMs not found: install VICE or set R65_C64_ROMS"))
+        Err(std::io::Error::other(format!(
+            "C64 ROMs not found ({ROM_FILES}) in {}: install VICE with its ROMs (Debian's and Ubuntu's \
+             vice package has none) or set R65_C64_ROMS to a folder that holds them",
+            dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        )))
     }
+}
+
+/// The ROM files r65 reads (VICE's names): C64 (`R65_C64_ROMS`) and 1541-II (`R65_DRIVE_ROM`).
+pub const ROM_FILES: &str =
+    "kernal-901227-03.bin, basic-901226-01.bin, chargen-901225-01.bin; 1541: dos1541ii-251968-03.bin";
+
+/// Where VICE keeps its ROMs, the folder `sub` (C64, DRIVES) of: Homebrew's VICE, the
+/// system's (`/usr/share/vice`, `/usr/lib/vice`, `/usr/local/share/vice`), and the
+/// user's own (`~/.local/share/vice`, where VICE looks for ROMs a package left out).
+pub fn vice_dirs(sub: &str) -> Vec<std::path::PathBuf> {
+    let mut bases: Vec<std::path::PathBuf> = [
+        "/opt/homebrew/opt/vice/share/vice",
+        "/usr/local/opt/vice/share/vice",
+        "/usr/share/vice",
+        "/usr/lib/vice",
+        "/usr/local/share/vice",
+    ]
+    .iter()
+    .map(std::path::PathBuf::from)
+    .collect();
+    if let Some(h) = std::env::var_os("HOME") {
+        bases.push(Path::new(&h).join(".local/share/vice"));
+    }
+    bases.into_iter().map(|b| b.join(sub)).collect()
 }
 
 // ---------------------------------------------------------------- CIA (6526)
@@ -749,6 +785,7 @@ enum Page {
 
 /// The VIC's per-line state (counters, flip-flops, sprite DMA) and the recorded lines of
 /// the frame being drawn and of the last complete one.
+#[derive(Clone)]
 struct VicLines {
     cur: Vec<LineRec>,
     last: Vec<LineRec>,
@@ -898,7 +935,19 @@ const PORT_PULLUPS: u8 = 0x17;
 /// Port bits that float when they are inputs: 3 (cassette write), 6 and 7 (not connected).
 const PORT_FLOATING: u8 = 0xc8;
 
+/// A view of memory for [`C64Bus::peek_bank`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bank {
+    /// As the CPU sees it now ($01 decides).
+    Cpu,
+    /// The 64 KB of RAM.
+    Ram,
+    /// The I/O chips at $D000-$DFFF, RAM elsewhere.
+    Io,
+}
+
 /// Everything except the CPU.
+#[derive(Clone)]
 pub struct C64Bus {
     pub ram: Box<[u8; 0x10000]>,
     pub color: Box<[u8; 0x400]>,
@@ -917,12 +966,26 @@ pub struct C64Bus {
     cia2: Cia,
     pub vic: [u8; 0x40],
     raster_cmp: u16,
-    raster_hit_line: Option<u16>,
+    /// The raster compare matched in the last cycle compared (VICE's
+    /// `raster_irq_triggered`): an interrupt needs a cycle without a match first.
+    raster_match: bool,
+    /// When the compare next has to be made (a compare write: the cycle after it; line 0:
+    /// its second cycle, when the counter turns from 311 to 0), or MAX.
+    raster_due: u64,
     vic_latch: u8,
     vic_enable: u8,
     den_latch: bool,
     coll_ss: u8,
     coll_sb: u8,
+    /// The draws of this line's cycles before `coll_done` are in `coll_ss`/`coll_sb` already
+    /// (a read in the middle of the line counted them); those before `ss_skip`/`sb_skip` were
+    /// cleared by a read of $D01E/$D01F (from the next line on, 63 less).
+    coll_done: usize,
+    ss_skip: usize,
+    sb_skip: usize,
+    /// When $D019 last acknowledged the sprite-sprite and sprite-background interrupt
+    /// (0 = never): the collisions found when detection starts late latch only after it.
+    coll_ack_at: [u64; 2],
     /// The SID: registers and envelopes (`crate::sid`).
     pub sid: Sid,
     /// When set, every SID write is appended (`c64run --sid-log`).
@@ -932,6 +995,10 @@ pub struct C64Bus {
     /// Joystick port 2 / 1, active low (bit 0 up, 1 down, 2 left, 3 right, 4 fire).
     pub joy2: u8,
     pub joy1: u8,
+    /// Keys waiting for the KERNAL's keyboard buffer ($0277, count in $C6), as VICE's
+    /// `kbdbuf` queue: at the start of each frame (VICE's vsync), when the buffer is empty,
+    /// up to 10 of them go in.
+    pub key_queue: std::collections::VecDeque<u8>,
     /// Let the VIC stop the CPU (BA) for a badline's character fetches and for sprite fetches.
     pub badlines: bool,
     /// Find sprite collisions line by line, as the VIC does: needed only for the
@@ -951,8 +1018,9 @@ pub struct C64Bus {
     pub clock: u64,
     pub stolen: u64,
     pub sid_writes: u64,
-    /// The last value written to $D7FF: VICE's "debug cartridge", through which test
-    /// programs report their result (0 = passed).
+    /// The first value written to $D7FF: VICE's "debug cartridge", through which test
+    /// programs report their result (0 = passed). VICE ends at that write; later ones (the
+    /// second write of an `INC $D7FF`) are ignored until this is set to None again.
     pub debug_exit: Option<u8>,
     /// The clock of that write.
     pub debug_exit_at: u64,
@@ -983,6 +1051,9 @@ pub struct C64Bus {
     vic_bus: (u64, u8),
     /// CIA2's port A as the bus last saw it (PRA | !DDRA): VICE tells the bus only changes.
     iec_pa: u8,
+    /// Without a drive, the bus's copy of that port, inverted (VICE's `iec_fast_1541`):
+    /// all ones until the port first changes.
+    iec_fast: u8,
 }
 
 impl C64Bus {
@@ -1013,17 +1084,25 @@ impl C64Bus {
             cia2: Cia::new(),
             vic: [0; 0x40],
             raster_cmp: 0,
-            raster_hit_line: None,
-            vic_latch: 0,
+            // VICE's reset: line 0, compare 0, not yet triggered, so its first cycle
+            // matches and latches the raster interrupt
+            raster_match: true,
+            raster_due: u64::MAX,
+            vic_latch: 1,
             vic_enable: 0,
             den_latch: false,
             coll_ss: 0,
             coll_sb: 0,
+            coll_done: 0,
+            ss_skip: 0,
+            sb_skip: 0,
+            coll_ack_at: [0; 2],
             sid: Sid::new(0),
             sid_log: None,
             keys: [0xff; 8],
             joy2: 0xff,
             joy1: 0xff,
+            key_queue: std::collections::VecDeque::new(),
             badlines: true,
             collisions: false,
             vl: VicLines::new(),
@@ -1045,9 +1124,11 @@ impl C64Bus {
             cpu_cycles: [0; 3],
             drive: None,
             iec_pa: 0xff,
+            iec_fast: 0xff,
             bank_glitch: None,
             vic_bus: (u64::MAX, 0xff),
         };
+        b.sid.noise_seed = seed;
         b.remap();
         b
     }
@@ -1105,7 +1186,12 @@ impl C64Bus {
         matches!(self.map[(addr >> 12) as usize], Page::Basic | Page::Kernal)
     }
 
-    /// What the CPU would read, without side effects (for tools).
+    /// What the CPU would read, without side effects and without running anything (for
+    /// tools). For the I/O chips it is their registers as they stand: $D01E/$D01F hold the
+    /// collisions drawn so far (a read draws up to its cycle first), colour RAM its low
+    /// nibble only (a read has the VIC's byte in the upper four bits), $DE00-$DFFF 0 (a
+    /// read has the VIC's byte), $DD00 the serial lines as the drive last left them.
+    /// [`read_copy`](Self::read_copy) gives what a read returns.
     pub fn peek(&self, addr: u16) -> u8 {
         match addr {
             0 => return self.port_ddr,
@@ -1117,7 +1203,54 @@ impl C64Bus {
             Page::Basic => self.roms.basic[(addr - 0xa000) as usize],
             Page::Kernal => self.roms.kernal[(addr - 0xe000) as usize],
             Page::Char => self.roms.chargen[(addr & 0x0fff) as usize],
+            Page::Io if (0xd400..0xd800).contains(&addr) => self.sid.peek(self.clock, addr as u8),
             Page::Io => self.io_value(addr),
+        }
+    }
+
+    /// What a CPU read of `addr` returns now, without its side effects on this machine:
+    /// for I/O the read runs on a copy (all but the sound renderer and the SID log), so it
+    /// has what only a read works out: the serial lines at $DD00 (the drive caught up on
+    /// the copy), the VIC's byte in colour RAM's upper bits and at $DE00-$DFFF. Elsewhere
+    /// `peek`. c64run's --peek and --expect read this way.
+    pub fn read_copy(&mut self, addr: u16) -> u8 {
+        if addr < 2 || !matches!(self.map[(addr >> 12) as usize], Page::Io) {
+            return self.peek(addr);
+        }
+        self.io_read_on_copy(addr)
+    }
+
+    /// `read_copy` in the given bank: `Bank::Io` reads the chips at $D000-$DFFF on a copy
+    /// whatever $01 says (the SID's registers as last written, as `peek_bank`), the
+    /// other banks are `read_copy` and `peek_bank`.
+    pub fn read_copy_bank(&mut self, bank: Bank, addr: u16) -> u8 {
+        match bank {
+            Bank::Cpu => self.read_copy(addr),
+            Bank::Io if (0xd000..0xe000).contains(&addr) && !(0xd400..0xd800).contains(&addr) => {
+                self.io_read_on_copy(addr)
+            }
+            _ => self.peek_bank(bank, addr),
+        }
+    }
+
+    fn io_read_on_copy(&mut self, addr: u16) -> u8 {
+        let (audio, log) = (self.sid.audio.take(), self.sid_log.take());
+        let mut copy = self.clone();
+        (self.sid.audio, self.sid_log) = (audio, log);
+        copy.io_read(addr)
+    }
+
+    /// What a tool reads at `addr` in the given bank, without side effects: `Bank::Cpu` is
+    /// [`peek`](Self::peek); `Bank::Ram` is the RAM, under the ROMs and the I/O too;
+    /// `Bank::Io` is the chips at $D000-$DFFF (colour RAM included) whatever $01 says, and
+    /// RAM elsewhere. Like the `bank` command of VICE's monitor, whose SID shows the values
+    /// last written ($D400-$D418; the read-only $D419-$D41C as a read sees them). The other
+    /// chips as [`peek`](Self::peek) has them (registers as they stand).
+    pub fn peek_bank(&self, bank: Bank, addr: u16) -> u8 {
+        match bank {
+            Bank::Cpu => self.peek(addr),
+            Bank::Io if (0xd000..0xe000).contains(&addr) => self.io_value(addr),
+            Bank::Ram | Bank::Io => self.ram[addr as usize],
         }
     }
 
@@ -1209,12 +1342,28 @@ impl C64Bus {
         }
     }
 
-    fn raster_hit(&mut self, when: u64) {
-        if self.raster_hit_line != Some(self.line) {
-            self.raster_hit_line = Some(self.line);
+    /// The raster compare in cycle `when`, the counter at `raster`: from no match to a
+    /// match latches the interrupt (VICE `vicii-cycle.c`, every cycle; here only when the
+    /// counter or the compare value changes, the only times the answer can change).
+    fn raster_compare(&mut self, raster: u16, when: u64) {
+        let m = raster == self.raster_cmp;
+        if m && !self.raster_match {
             self.vic_latch |= 1;
             self.irq_changed(when);
         }
+        self.raster_match = m;
+    }
+
+    /// The compare due (`raster_due`), if its cycle has come; `line_start` is when the
+    /// line it falls in began (in line 0's first cycle the counter still reads 311).
+    fn raster_due_now(&mut self, line: u16, line_start: u64) {
+        let t = self.raster_due;
+        if t > self.clock || t < line_start || t >= line_start + CYCLES_PER_LINE {
+            return;
+        }
+        self.raster_due = u64::MAX;
+        let raster = if line == 0 && t == line_start { LINES_PER_FRAME - 1 } else { line };
+        self.raster_compare(raster, t);
     }
 
     /// The last drawn picture: PIC_W × PIC_H colour indices.
@@ -1289,13 +1438,14 @@ impl C64Bus {
 
     /// A CPU access in exact mode, before it happens: a read first waits while BA is low
     /// (a write goes through); the access is then this cycle's. A badline that the last
-    /// write began has its fetches made here: the CPU is about to read (the bus it holds
-    /// during the VIC's first three cycles carries what it reads).
+    /// write began has its fetches made here: the CPU is about to read its next opcode,
+    /// and the VIC's first three cycles take their colour from the RAM at that address
+    /// (VICE's `ram_base_phi2[reg_pc]`: RAM even where a ROM or I/O is visible).
     #[inline(always)]
     fn cpu_access(&mut self, addr: u16, write: bool) {
         if !write {
             if let Some((c, at)) = self.vl.late.take() {
-                let v = self.peek(addr);
+                let v = self.ram[addr as usize];
                 self.late_badline(c, at, v);
             }
             self.wait_for_ba();
@@ -1326,13 +1476,15 @@ impl C64Bus {
         if self.line_cycle >= self.vl.event_at {
             self.line_events();
         }
+        if self.raster_due <= self.clock {
+            self.raster_due_now(self.line, self.clock - self.line_cycle);
+        }
         if self.line_cycle < CYCLES_PER_LINE {
             return;
         }
         self.end_line();
         self.line_cycle -= CYCLES_PER_LINE;
         self.line += 1;
-        self.raster_hit_line = None;
         if self.line == LINES_PER_FRAME {
             self.line = 0;
             self.frame += 1;
@@ -1345,11 +1497,37 @@ impl C64Bus {
         if self.line == 0x30 {
             self.den_latch = self.vic[0x11] & 0x10 != 0;
         }
-        if self.line == self.raster_cmp {
-            // the compare matches in the line's first cycle (line 0: one cycle later)
-            self.raster_hit(self.clock + (self.line == 0) as u64);
+        // the counter takes the line's number in its first cycle (line 0: in its second)
+        let start = self.clock - self.line_cycle;
+        if self.line == 0 {
+            self.raster_due = self.raster_due.min(start + 1);
+        } else {
+            self.raster_compare(self.line, start);
+        }
+        if self.raster_due <= self.clock {
+            self.raster_due_now(self.line, start);
         }
         self.start_line();
+    }
+
+    /// Type PETSCII keys through the KERNAL's keyboard buffer as VICE's `kbdbuf_feed` does:
+    /// queued, and up to 10 at a time go into the buffer when it is empty (now, and at
+    /// each frame start), so nothing the program has not read yet is overwritten. None go
+    /// in before `KEYS_FROM` (VICE waits as long for the KERNAL to set its buffer up).
+    pub fn queue_keys(&mut self, bytes: &[u8]) {
+        self.key_queue.extend(bytes);
+        self.flush_keys();
+    }
+
+    fn flush_keys(&mut self) {
+        if self.key_queue.is_empty() || self.ram[0xc6] != 0 || self.clock < KEYS_FROM {
+            return;
+        }
+        let n = self.key_queue.len().min(10);
+        for (i, k) in self.key_queue.drain(..n).enumerate() {
+            self.ram[0x277 + i] = k;
+        }
+        self.ram[0xc6] = n as u8;
     }
 
     /// Start of a raster line: badline, video counter, sprite counters; the line's record
@@ -1390,6 +1568,10 @@ impl C64Bus {
                 vl.disp &= !bit;
             }
         }
+        if line == 0 {
+            self.flush_keys();
+        }
+        let vl = &mut self.vl;
         let rec = &mut vl.rec;
         rec.regs.copy_from_slice(&self.vic[..0x2f]);
         rec.nw = 0;
@@ -1465,8 +1647,8 @@ impl C64Bus {
     }
 
     /// The fetches of a badline that a write in cycle `c` of the line has just begun; `at`
-    /// is where in the matrix buffer the first goes, `bus` what the CPU, stopped by now,
-    /// reads next (its next opcode). Before the first fetch cycle it is a whole badline.
+    /// is where in the matrix buffer the first goes, `bus` the RAM byte at the CPU's next
+    /// opcode (RAM under a ROM too, as in VICE). Before the first fetch cycle it is a whole badline.
     /// After it the row counter is not reset any more and the characters already passed are
     /// not fetched; those in the first three cycles of BA read $FF.
     fn late_badline(&mut self, c: u64, at: usize, bus: u8) {
@@ -1559,7 +1741,8 @@ impl C64Bus {
         }
         if (10..15).contains(&k) {
             // five refreshes per line from $3FFF down, restarting with the frame
-            let r = (0xff - 5 * self.line as u32 - (k as u32 - 10)) & 0xff;
+            // an 8-bit counter: it wraps (VICE vicii-fetch.c)
+            let r = 0xffu8.wrapping_sub((5 * self.line as u32 + (k as u32 - 10)) as u8);
             return self.vic_read(0x3f00 | r as u16);
         }
         // sprite n: pointer in cycle 57 + 2n, data in the next (3-7 in the next line)
@@ -1644,22 +1827,62 @@ impl C64Bus {
         if self.collisions {
             let d = self.coll.get_or_insert_with(|| Box::new(Draw::new(&rec)));
             d.line(line, &rec, None);
-            let (ss, sb) = (d.ss, d.sb);
-            if ss != 0 {
-                if self.coll_ss == 0 {
-                    self.vic_latch |= 4;
-                    self.irq_changed(self.clock);
-                }
-                self.coll_ss |= ss;
-            }
-            if sb != 0 {
-                if self.coll_sb == 0 {
-                    self.vic_latch |= 2;
-                    self.irq_changed(self.clock);
-                }
-                self.coll_sb |= sb;
-            }
+            let (ss, _) = d.found(self.coll_done.max(self.ss_skip), 63);
+            let (_, sb) = d.found(self.coll_done.max(self.sb_skip), 63);
+            self.collided(ss, sb);
         }
+        self.coll_done = 0;
+        self.ss_skip = self.ss_skip.saturating_sub(63);
+        self.sb_skip = self.sb_skip.saturating_sub(63);
+    }
+
+    /// New collisions: the bits latch, and an empty register that gets one raises the
+    /// collision interrupt.
+    fn collided(&mut self, ss: u8, sb: u8) {
+        if ss != 0 {
+            if self.coll_ss == 0 {
+                self.vic_latch |= 4;
+                self.irq_changed(self.clock);
+            }
+            self.coll_ss |= ss;
+        }
+        if sb != 0 {
+            if self.coll_sb == 0 {
+                self.vic_latch |= 2;
+                self.irq_changed(self.clock);
+            }
+            self.coll_sb |= sb;
+        }
+    }
+
+    /// A read of $D01E/$D01F in the middle of a line: VICE sets the collision bits as it
+    /// draws the pixels, and the draw of a cycle comes before the CPU's access in it. r65
+    /// draws a line when it ends, so here the line so far is replayed on a copy of the
+    /// pipeline, with the fetches made up to now, and the draws of cycles up to this one
+    /// are counted.
+    fn collisions_to_now(&mut self) {
+        let k = self.line_cycle as usize;
+        if !self.collisions || k < self.coll_done {
+            return;
+        }
+        if self.line_cycle >= C58_CYCLE {
+            self.cycle58();
+        }
+        self.vic_catch_up();
+        let vl = &self.vl;
+        let mut rec = vl.rec;
+        rec.spr[3..].copy_from_slice(&vl.next[3..]);
+        rec.codes = vl.codes;
+        rec.colors = vl.colors;
+        rec.spr_next = vl.next;
+        rec.spr_on_next = vl.disp;
+        let Some(coll) = &self.coll else { return };
+        let mut d = coll.clone();
+        d.line(self.line, &rec, None);
+        let (ss, _) = d.found(self.coll_done.max(self.ss_skip), k + 1);
+        let (_, sb) = d.found(self.coll_done.max(self.sb_skip), k + 1);
+        self.coll_done = k + 1;
+        self.collided(ss, sb);
     }
 
     /// Cycles 55 and 56 on the chip: which sprites start being fetched (enabled and Y
@@ -1744,21 +1967,34 @@ impl C64Bus {
         let mut d = Box::new(Draw::new(&vl.last[prev]));
         d.line(prev as u16, &vl.last[prev], None);
         let (mut ss, mut sb) = (0, 0);
+        // when each register got its first bit (the end of that line): the interrupt
+        // latched then, unless $D019 acknowledged it since
+        let (mut ss_at, mut sb_at) = (None, None);
+        let line_start = self.clock - self.line_cycle;
         for r in (now..n).chain(0..now) {
             let rec = if r < now { &vl.cur[r] } else { &vl.last[r] };
             d.line(r as u16, rec, None);
+            let back = if r < now { now - r } else { n - r + now } as u64;
+            let end = (line_start + CYCLES_PER_LINE).saturating_sub(back * CYCLES_PER_LINE);
+            if d.ss != 0 && ss == 0 {
+                ss_at = Some(end);
+            }
+            if d.sb != 0 && sb == 0 {
+                sb_at = Some(end);
+            }
             ss |= d.ss;
             sb |= d.sb;
         }
         self.coll = Some(d);
-        if ss != 0 {
+        let latch = |first: Option<u64>, ack: u64, was: u8| was == 0 && first.is_some_and(|t| t > ack);
+        if latch(ss_at, self.coll_ack_at[0], self.coll_ss) {
             self.vic_latch |= 4;
-            self.coll_ss |= ss;
         }
-        if sb != 0 {
+        if latch(sb_at, self.coll_ack_at[1], self.coll_sb) {
             self.vic_latch |= 2;
-            self.coll_sb |= sb;
         }
+        self.coll_ss |= ss;
+        self.coll_sb |= sb;
         if ss | sb != 0 {
             self.irq_changed(self.clock);
         }
@@ -1788,11 +2024,17 @@ impl C64Bus {
                     _ => self.vic[r as usize],
                 }
             }
+            0xd400..=0xd7ff if addr & 0x1f < 0x19 => self.sid.regs[(addr & 0x1f) as usize],
             0xd400..=0xd7ff => self.sid.peek(self.clock, addr as u8),
             0xd800..=0xdbff => self.color[(addr & 0x3ff) as usize],
             0xdc00..=0xdcff => {
                 let (a, b) = if addr & 0x0e == 0 { self.cia1_lines() } else { (0xff, 0xff) };
                 self.cia1.value(addr, a, b)
+            }
+            0xdd00..=0xddff if addr & 0x0f == 0 => {
+                // the lines as the drive last left them (a peek runs no drive code)
+                let lines = self.drive.as_ref().map_or_else(|| self.iec_fast_lines(), |d| d.iec_lines());
+                self.cia2_pa(lines)
             }
             0xdd00..=0xddff => self.cia2.value(addr, 0xff, 0xff),
             _ => 0,
@@ -1833,6 +2075,10 @@ impl C64Bus {
     fn io_read(&mut self, addr: u16) -> u8 {
         if matches!(addr, 0xd000..=0xd3ff) && matches!(addr & 0x3f, 0x1e | 0x1f) {
             self.collisions_on();
+            self.collisions_to_now();
+        }
+        if matches!(addr, 0xd000..=0xd3ff) && matches!(addr & 0x3f, 0x19 | 0x1a) {
+            self.collisions_to_now(); // their interrupt bits, drawn up to this cycle
         }
         match addr {
             0xdc00..=0xdcff => {
@@ -1845,18 +2091,12 @@ impl C64Bus {
             }
             0xdd00..=0xddff => {
                 self.sync_cias();
-                if let (0, Some(d)) = (addr & 0x0f, &mut self.drive) {
-                    // VICE: the port's bits 0-5 as the CIA drives them, the bus lines
-                    // ORed over them
-                    let lines = d.iec_read(self.clock);
-                    return ((self.cia2.pra | !self.cia2.ddra) & 0x3f) | lines;
-                }
                 if addr & 0x0f == 0 {
-                    // no device on the bus: a line is low exactly when the C64 itself pulls
-                    // it, so CLK IN and DATA IN read CLK OUT and DATA OUT inverted (VICE's
-                    // `iecbus_cpu_read_conf0`)
-                    let lines = ((!self.iec_pa & 0x30) << 2) | 0x3f;
-                    return self.cia2.read(addr, lines, 0xff);
+                    let lines = match &mut self.drive {
+                        Some(d) => d.iec_read(self.clock),
+                        None => self.iec_fast_lines(),
+                    };
+                    return self.cia2_pa(lines);
                 }
                 return self.cia2.read(addr, 0xff, 0xff);
             }
@@ -1869,8 +2109,10 @@ impl C64Bus {
         let v = self.io_value(addr);
         match addr {
             0xd000..=0xd3ff => match addr & 0x3f {
-                0x1e => self.coll_ss = 0,
-                0x1f => self.coll_sb = 0,
+                // VICE clears the register in the next cycle, after that cycle's draw: its
+                // collisions are lost as well
+                0x1e => (self.coll_ss, self.ss_skip) = (0, self.line_cycle as usize + 2),
+                0x1f => (self.coll_sb, self.sb_skip) = (0, self.line_cycle as usize + 2),
                 _ => {}
             },
             0xd400..=0xd7ff => return self.sid.read(self.clock, addr as u8),
@@ -1879,11 +2121,12 @@ impl C64Bus {
         v
     }
 
+    /// A new compare value: VICE compares it from the cycle after the write (after a write
+    /// in a line's last cycle, with the next line's number; line 0's first cycle still
+    /// reads 311). A second write before then replaces it unseen.
     fn set_raster_cmp(&mut self, cmp: u16) {
         self.raster_cmp = cmp;
-        if cmp == self.line {
-            self.raster_hit(self.clock + 1); // a compare write that matches the current line triggers at once
-        }
+        self.raster_due = self.raster_due.min(self.clock + 1);
     }
 
     fn io_write(&mut self, addr: u16, v: u8) {
@@ -1914,10 +2157,20 @@ impl C64Bus {
                     }
                     0x12 => self.set_raster_cmp((self.raster_cmp & 0x100) | v as u16),
                     0x19 => {
+                        // VICE latches a collision in the cycle it is drawn: those up to
+                        // now are in before the acknowledgement
+                        self.collisions_to_now();
                         self.vic_latch &= !(v & 0x0f);
+                        if v & 4 != 0 {
+                            self.coll_ack_at[0] = self.clock;
+                        }
+                        if v & 2 != 0 {
+                            self.coll_ack_at[1] = self.clock;
+                        }
                         self.irq_changed(self.clock + 1);
                     }
                     0x1a => {
+                        self.collisions_to_now();
                         if v & 0x06 != 0 {
                             self.collisions_on();
                         }
@@ -1945,7 +2198,7 @@ impl C64Bus {
                         value: v,
                     });
                 }
-                if addr == 0xd7ff {
+                if addr == 0xd7ff && self.debug_exit.is_none() {
                     self.debug_exit = Some(v);
                     self.debug_exit_at = self.clock;
                 }
@@ -1971,6 +2224,7 @@ impl C64Bus {
                     let pa = self.cia2.pra | !self.cia2.ddra;
                     if pa != self.iec_pa {
                         self.iec_pa = pa;
+                        self.iec_fast = !pa;
                         if let Some(d) = &mut self.drive {
                             d.iec_write(pa, self.clock);
                         }
@@ -1979,6 +2233,19 @@ impl C64Bus {
             }
             _ => {}
         }
+    }
+
+    /// CIA2 port A as VICE's `read_ciapa` reads it: bits 0-5 as the CIA drives them, the
+    /// serial bus `lines` (bits 6, 7) ORed over them whatever the direction register says.
+    fn cia2_pa(&self, lines: u8) -> u8 {
+        ((self.cia2.pra | !self.cia2.ddra) & 0x3f) | lines
+    }
+
+    /// The bus without a device (VICE's `iecbus_cpu_read_conf0`): a line is low exactly
+    /// when the C64 itself pulls it, so CLK IN and DATA IN read CLK OUT and DATA OUT
+    /// inverted.
+    fn iec_fast_lines(&self) -> u8 {
+        (self.iec_fast & 0x30) << 2
     }
 
     /// Start of the 16 KB the VIC sees (CIA2 port A bits 0-1, inverted).
@@ -2157,8 +2424,47 @@ pub struct Hit {
     pub a: u8,
     pub x: u8,
     pub y: u8,
+    pub sp: u8,
+    pub p: u8,
 }
 
+/// The answer of one of VICE's autostart screen checks.
+enum Check {
+    Yes,
+    No,
+    NotYet,
+}
+
+/// A file name as typed on the C64 (ASCII letters become the unshifted PETSCII ones). As
+/// VICE's autostart, the name ends at its first $A0 (a directory entry's padding), and an
+/// empty one is `*`.
+fn petscii_name(name: &[u8]) -> Vec<u8> {
+    let name = &name[..name.iter().position(|&c| c == 0xa0).unwrap_or(name.len())];
+    if name.is_empty() {
+        return b"*".to_vec();
+    }
+    name.iter().map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// A whole C64, as c64run runs it (`C64::new`):
+///
+/// ```no_run
+/// use r65::c64::{Roms, C64, CYCLES_PER_FRAME};
+/// let mut m = C64::new(Roms::find()?);              // VICE's ROMs, or $R65_C64_ROMS
+/// let prg = std::fs::read("game.prg")?;
+/// m.autostart_like_vice(&prg)?;                      // LOAD and RUN when VICE would
+/// m.run_until(m.bus.clock + 100 * CYCLES_PER_FRAME); // 100 frames
+/// let labels = r65::profile::Labels::parse(&std::fs::read_to_string("labels.txt")?)?;
+/// let main_loop = labels.addr("main_loop").ok_or("no main_loop")?;
+/// m.run_until_pc(main_loop, m.bus.clock + 50 * CYCLES_PER_FRAME)?; // the next visit
+/// m.bus.joy2 = !0x10;                                // fire held (bits low = pressed)
+/// m.run_until(m.bus.clock + 10 * CYCLES_PER_FRAME);
+/// println!("score byte: {}", m.bus.peek(0x0400));    // what the CPU sees there
+/// print!("{}", m.screen_text());
+/// m.save_png(std::path::Path::new("shot.png"))?;     // VICE's screenshot size and colours
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone)]
 pub struct C64 {
     pub cpu: Mpu,
     pub bus: C64Bus,
@@ -2176,19 +2482,38 @@ pub struct C64 {
 }
 
 impl C64 {
-    /// Power on: the CPU starts at the KERNAL's reset vector. VICE's random numbers are
-    /// seeded as `x64sc -seed 1` seeds them (`with_seed`).
+    /// Power on the machine c64run runs: the CPU as the real chip (`cpu.real_chip`; false
+    /// gives py65's core, c64run's `--py65`), the 8580 SID, the C64C's 8521 CIAs, badlines,
+    /// collisions found when the program first looks. It starts at the KERNAL's reset
+    /// vector; VICE's random numbers are seeded as `x64sc -seed 1` seeds them (`with_seed`).
     pub fn new(roms: Roms) -> Self {
         Self::with_seed(roms, 1)
     }
 
     /// Power on with VICE's random numbers seeded as `x64sc -seed SEED` seeds them.
+    ///
+    /// The bus keeps time with the chip's cycles (`bus.exact`) from the first `step` (or
+    /// `reset_cpu`) on, which sets it from `cpu.real_chip`; before that, direct bus reads
+    /// and writes (and a bare `cpu.reset(&mut m.bus)`) do not advance the machine, which is
+    /// how tests and `autostart` set it up.
     pub fn with_seed(roms: Roms, seed: u64) -> Self {
         let mut bus = C64Bus::with_seed(roms, seed);
         let mut cpu = Mpu::with_start_pc(&mut bus, None);
+        cpu.real_chip = true; // as c64run (`--py65` turns it off)
         cpu.p |= INTERRUPT; // the chip's reset sets I (VICE shows it at the first instruction)
         bus.tick(RESET_CYCLES);
         C64 { cpu, bus, watch: Vec::new(), hits: Vec::new(), undocumented: [0; 256], instructions: 0, entry_at: u64::MAX }
+    }
+
+    /// The CPU's reset, through the machine: the bus first takes the CPU's mode (as `step`
+    /// does), so in real-chip mode the seven cycles are the machine's too (a bare
+    /// `cpu.reset(&mut m.bus)` before the first `step` advances only the CPU). RAM and the
+    /// chips are left as they are: this is not the reset button (VICE's reset also starts
+    /// the VIC's raster over and resets the CIAs, the SID and the drive).
+    pub fn reset_cpu(&mut self) {
+        self.bus.exact = self.cpu.real_chip;
+        self.cpu.reset(&mut self.bus);
+        self.bus.sync_cias();
     }
 
     /// One instruction, then interrupts are taken (NMI first).
@@ -2203,7 +2528,8 @@ impl C64 {
         self.entry_at = u64::MAX;
         if !self.watch.is_empty() && !jammed && self.watch.contains(&self.cpu.pc) {
             let (clock, line, cycle) = (self.bus.clock, self.bus.line, self.bus.line_cycle as u8);
-            self.hits.push(Hit { pc: self.cpu.pc, clock, line, cycle, a: self.cpu.a, x: self.cpu.x, y: self.cpu.y });
+            let c = &self.cpu;
+            self.hits.push(Hit { pc: c.pc, clock, line, cycle, a: c.a, x: c.x, y: c.y, sp: c.sp, p: c.p });
         }
         let exact = self.cpu.real_chip;
         self.bus.exact = exact;
@@ -2226,7 +2552,7 @@ impl C64 {
         }
         if !exact {
             if let Some((c, at)) = self.bus.vl.late.take() {
-                let v = self.bus.peek(self.cpu.pc);
+                let v = self.bus.ram[self.cpu.pc as usize];
                 self.bus.late_badline(c, at, v);
             }
             self.bus.tick(self.cpu.processor_cycles.wrapping_sub(before));
@@ -2306,6 +2632,27 @@ impl C64 {
         }
     }
 
+    /// Run until an instruction is about to begin at `pc` (at once if the CPU is there
+    /// already: `step` first to get its next visit), at most until the clock reaches
+    /// `max`. Gives the clock it stopped at; an error if `max` came first or the CPU
+    /// jammed.
+    pub fn run_until_pc(&mut self, pc: u16, max: u64) -> Result<u64, String> {
+        while self.cpu.pc != pc || self.cpu.jammed {
+            if self.cpu.jammed {
+                return Err(format!("the CPU jammed at ${:04x} (clock {})", self.cpu.pc.wrapping_sub(1), self.bus.clock));
+            }
+            if self.bus.clock >= max {
+                return Err(format!("${pc:04x} not reached by clock {max} (the CPU is at ${:04x})", self.cpu.pc));
+            }
+            self.step();
+        }
+        // an instruction that began before `max` can end after it
+        if self.bus.clock > max {
+            return Err(format!("${pc:04x} reached at clock {}, after {max}", self.bus.clock));
+        }
+        Ok(self.bus.clock)
+    }
+
     /// Run `n` frames.
     pub fn run_frames(&mut self, n: u64) {
         let target = self.bus.frame.saturating_add(n);
@@ -2380,53 +2727,133 @@ impl C64 {
         Ok(())
     }
 
-    /// Boot, LOAD"*",8,1 from the drive, RUN once BASIC is READY again. Returns where the
-    /// file went (start, end exclusive): the first file's load address, and the end as the
-    /// KERNAL leaves it in $AE/$AF.
+    /// Boot, LOAD"*",8,1 from the drive, RUN once BASIC is READY again
+    /// (`autostart_disk_file`, within 120 s). Returns where the file went (start, end
+    /// exclusive), as the KERNAL's LOAD put it.
     pub fn autostart_disk(&mut self) -> Result<(u16, u32), String> {
+        let deadline = self.bus.clock + 120 * 985_248;
+        self.autostart_disk_file(None, deadline)
+    }
+
+    /// `autostart_disk_like_vice`, from the moment BASIC is first READY (`boot`) instead
+    /// of 3 s after power-on.
+    pub fn autostart_disk_file(&mut self, file: Option<&[u8]>, deadline: u64) -> Result<(u16, u32), String> {
         self.boot()?;
-        self.type_text(b"LOAD\"*\",8,1\r")?;
-        let limit = self.bus.clock + 120 * 985_248;
-        let mut gone = false;
-        loop {
-            if self.bus.clock > limit {
-                return Err("LOAD did not finish within 120 s".into());
-            }
-            for _ in 0..20_000 {
-                self.step();
-            }
-            let t = self.screen_text();
-            if t.contains("?file not found") || t.contains("?device not present") {
-                return Err(t.lines().filter(|l| l.starts_with('?')).collect::<Vec<_>>().join(" "));
-            }
-            // the READY. of the boot scrolls up; wait for the one after "loading"
-            let after = t.rfind("loading").map(|i| &t[i..]);
-            if let Some(a) = after {
-                gone = true;
-                if a.contains("ready.") {
-                    break;
-                }
-            } else if gone {
-                break;
-            }
-        }
-        // on to where the KERNAL waits for keys
-        let wait = self.bus.clock + 1_000_000;
-        while self.cpu.pc != 0xe5cd && self.bus.clock < wait {
+        self.autostart_disk_stages(file, deadline)
+    }
+
+    /// Boot and start a disk as VICE 3.10's `x64sc -autostart DISK.d64` does (with
+    /// `+autostart-delay-random`, as `autostart_like_vice`): from 3 s after power-on, at the
+    /// first instruction where READY. stands above the cursor (in its first column, the
+    /// cursor blink on), `LOAD"NAME",8,1` is typed (`NAME` = `*` without `file`; 10 keys at
+    /// once, the rest at the next frame starts); then SEARCHING FOR and LOADING have to
+    /// appear and, at the first instruction where READY. is back, RUN is typed. A program
+    /// that starts itself (the CPU leaves the ROMs for RAM after LOADING) gets no RUN. The
+    /// checks are VICE's (`autostart.c`), made after every instruction as VICE does; Err
+    /// if one fails or the LOAD has not finished by clock `deadline`. Returns where the
+    /// file went: its load address (in $AE/$AF when LOADING appears) and the end as the
+    /// KERNAL leaves it in $AE/$AF (exclusive: $10000 for a file that ends at $FFFF).
+    pub fn autostart_disk_like_vice(&mut self, file: Option<&[u8]>, deadline: u64) -> Result<(u16, u32), String> {
+        while self.bus.clock < VICE_AUTOSTART_DELAY {
             self.step();
         }
-        // ($C3/$C4 holds BASIC's start, not the file's, after a LOAD with secondary address 1)
-        let first = self.bus.drive.as_mut().and_then(|d| d.disk()).and_then(|g| {
-            let e = crate::gcr::directory(&g.image).into_iter().next()?;
-            crate::gcr::read_chain(&g.image, e.track as usize, e.sector as usize)
-        });
-        let start = match first {
-            Some(f) if f.len() >= 2 => u16::from_le_bytes([f[0], f[1]]),
-            _ => u16::from_le_bytes([self.bus.ram[0xc3], self.bus.ram[0xc4]]),
-        };
-        let end = u16::from_le_bytes([self.bus.ram[0xae], self.bus.ram[0xaf]]) as u32;
+        self.autostart_disk_stages(file, deadline)
+    }
+
+    fn autostart_disk_stages(&mut self, file: Option<&[u8]>, deadline: u64) -> Result<(u16, u32), String> {
+        let name = file.map_or(b"*".to_vec(), petscii_name);
+        let mut load = b"LOAD\"".to_vec();
+        load.extend_from_slice(&name);
+        load.extend_from_slice(b"\",8,1\r");
+        let stages: [(&[u8], bool); 4] =
+            [(b"READY.", true), (b"SEARCHING FOR", false), (b"LOADING", false), (b"READY.", true)];
+        let mut entered_rom = false;
+        let mut start = None;
+        for (n, &(text, ready)) in stages.iter().enumerate() {
+            loop {
+                match self.vice_autostart_check(text, ready) {
+                    Check::Yes => break,
+                    Check::No => {
+                        let what = String::from_utf8_lossy(text).to_lowercase();
+                        let screen = self.screen_text();
+                        let msg = screen.lines().filter(|l| l.starts_with('?')).collect::<Vec<_>>().join(" ");
+                        return Err(if msg.is_empty() { format!("no \"{what}\" where VICE's autostart looks") } else { msg });
+                    }
+                    Check::NotYet => {}
+                }
+                if self.left_rom(&mut entered_rom) {
+                    if n == 0 {
+                        return Err(format!("the CPU left the ROMs for ${:04x} before LOAD was typed", self.cpu.pc));
+                    }
+                    // the program started itself: VICE's autostart ends here, without RUN
+                    return Ok(self.loaded(start));
+                }
+                if self.bus.clock > deadline {
+                    return Err(format!("LOAD did not finish by cycle {deadline}"));
+                }
+                self.step();
+            }
+            match n {
+                0 => self.bus.queue_keys(&load),
+                2 => {
+                    // the KERNAL has read the file's load address and not stored a byte yet
+                    start = Some(u16::from_le_bytes([self.bus.ram[0xae], self.bus.ram[0xaf]]));
+                    entered_rom = false;
+                }
+                _ => {}
+            }
+        }
+        let r = self.loaded(start);
         self.type_petscii(b"RUN\r");
-        Ok((start, end))
+        Ok(r)
+    }
+
+    /// Where a LOAD put its file: `start` (BASIC's start if unknown), up to the end the
+    /// KERNAL leaves in $AE/$AF (exclusive; it wraps to $0000 for a file that ends at $FFFF).
+    fn loaded(&self, start: Option<u16>) -> (u16, u32) {
+        let start = start.unwrap_or(u16::from_le_bytes([self.bus.ram[0x2b], self.bus.ram[0x2c]]));
+        let end = u16::from_le_bytes([self.bus.ram[0xae], self.bus.ram[0xaf]]) as u32;
+        (start, if end < start as u32 { end + 0x10000 } else { end })
+    }
+
+    /// VICE's `check_rom_area`, asked while an autostart waits: once the CPU has been in
+    /// the KERNAL ($E000 on), has it gone on to RAM (not the BASIC ROM, not CHRGET at
+    /// $73-$8A)? Then the program has started itself.
+    fn left_rom(&self, entered: &mut bool) -> bool {
+        let pc = self.cpu.pc;
+        if !*entered {
+            *entered = pc >= 0xe000;
+            return false;
+        }
+        pc < 0xe000 && !(0xa000..0xc000).contains(&pc) && !(0x73..=0x8a).contains(&pc)
+    }
+
+    /// VICE's `check2`: is `text` on the cursor's line (`ready`: on the line above it, with
+    /// the cursor in its first column and its blink on)? Not yet while keys wait or while
+    /// the line holds only spaces and cursor-control codes where the text would be.
+    fn vice_autostart_check(&self, text: &[u8], ready: bool) -> Check {
+        let ram = &self.bus.ram;
+        if ram[0xc6] != 0 || !self.bus.key_queue.is_empty() {
+            return Check::NotYet;
+        }
+        let base = (ram[0xd1] as u16 | (ram[0xd2] as u16) << 8) & !0x3ff;
+        let mut line = base.wrapping_add(ram[0xd6] as u16 * 40);
+        let mut col = ram[0xd3];
+        while col >= 40 {
+            col -= 40;
+            line = line.wrapping_add(40);
+        }
+        if ready && (col != 0 || ram[0xcc] != 0) {
+            return Check::NotYet;
+        }
+        let at = if ready { line.wrapping_sub(40) } else { line };
+        for (i, &c) in text.iter().enumerate() {
+            let b = ram[at.wrapping_add(i as u16) as usize];
+            if b != c % 64 {
+                return if matches!(b, 0x20 | 0x0c | 0x13) { Check::NotYet } else { Check::No };
+            }
+        }
+        Check::Yes
     }
 
     /// Put PETSCII bytes into the keyboard buffer (at most 10; 13 = RETURN).
@@ -2452,7 +2879,8 @@ impl C64 {
     /// Boot, then load and RUN as VICE does when its delay ends at `cycle`: the keys are in
     /// the buffer one instruction after the first instruction that starts at or after
     /// `cycle` (measured against VICE for 14 delays, also where `cycle` falls into a
-    /// badline).
+    /// badline), once READY. stands above the cursor as VICE checks it (Err if something
+    /// else is there; no RUN if the CPU leaves the ROMs for RAM first).
     pub fn autostart_at_cycle(&mut self, prg: &[u8], cycle: u64) -> Result<(u16, u32), String> {
         self.boot()?;
         while self.bus.clock < cycle {
@@ -2460,6 +2888,17 @@ impl C64 {
         }
         self.step();
         let r = self.load_prg(prg)?;
+        // VICE then waits for READY. above the cursor (as for a disk) before it types RUN
+        let (mut entered_rom, limit) = (false, self.bus.clock + 10_000_000);
+        loop {
+            match self.vice_autostart_check(b"READY.", true) {
+                Check::Yes => break,
+                Check::No => return Err("no READY. above the cursor after the program was put in (VICE types no RUN)".into()),
+                Check::NotYet if self.left_rom(&mut entered_rom) => return Ok(r),
+                Check::NotYet if self.bus.clock > limit => return Err("no READY. after the program was put in".into()),
+                Check::NotYet => self.step(),
+            }
+        }
         self.type_petscii(b"RUN\r");
         Ok(r)
     }
@@ -2476,8 +2915,28 @@ impl C64 {
     }
 
     /// The text screen as the VIC sees it: 25 lines of 40 characters, screen codes mapped
-    /// to ASCII as in the lowercase charset; anything else as '.'.
+    /// to ASCII as in the lower-case character set (codes 1-26 are `a`-`z`, 65-90 `A`-`Z`)
+    /// whatever set the VIC shows; anything else as '.'. Milestones and the checks in
+    /// here match against it. [`screen_text_shown`](Self::screen_text_shown) reads the
+    /// screen in the set the VIC shows.
     pub fn screen_text(&self) -> String {
+        self.text_in(false)
+    }
+
+    /// The text screen as it looks: in the upper-case/graphics set of the character ROM
+    /// (the KERNAL's at power-on) codes 1-26 are `A`-`Z` and 64-127 graphics ('.'); in the
+    /// ROM's lower-case set as [`screen_text`](Self::screen_text). The set is the one the
+    /// VIC reads ($D018 and its bank, $DD00); a set in RAM counts as the upper-case one
+    /// when most of its letters (codes 1-26) are that set's, else as the lower-case one.
+    pub fn screen_text_shown(&self) -> String {
+        let base = ((self.bus.vic[0x18] & 0x0e) as u16) << 10;
+        let same = (1..=26u16)
+            .filter(|&c| (0..8).all(|r| self.bus.vic_read(base + c * 8 + r) == self.bus.roms.chargen[(c * 8 + r) as usize]))
+            .count();
+        self.text_in(same > 13)
+    }
+
+    fn text_in(&self, upper: bool) -> String {
         let screen = ((self.bus.vic[0x18] >> 4) as u16) * 0x400;
         let ecm = self.bus.vic[0x11] & 0x40 != 0;
         let mut s = String::with_capacity(41 * 25);
@@ -2486,10 +2945,12 @@ impl C64 {
             let c = if ecm { raw & 0x3f } else { raw & 0x7f };
             s.push(match c {
                 0 => '@',
+                1..=26 if upper => (b'A' + c - 1) as char,
                 1..=26 => (b'a' + c - 1) as char,
                 27 => '[',
                 29 => ']',
-                32..=63 | 65..=90 => c as char,
+                32..=63 => c as char,
+                65..=90 if !upper => c as char,
                 _ => '.',
             });
             if cell % 40 == 39 {
@@ -2568,7 +3029,7 @@ impl C64Bus {
     }
 }
 
-// ---------------------------------------------------------------- tiny PNG writer (no compression)
+// ---------------------------------------------------------------- tiny PNG writer
 
 mod png {
     fn crc32(data: &[u8]) -> u32 {
@@ -2590,21 +3051,124 @@ mod png {
         out.extend_from_slice(&crc32(&body).to_be_bytes());
     }
 
+    /// Bits into bytes, the first bit into the lowest place (deflate's order).
+    struct Bits {
+        out: Vec<u8>,
+        acc: u32,
+        n: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, v: u32, len: u32) {
+            self.acc |= v << self.n;
+            self.n += len;
+            while self.n >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.n -= 8;
+            }
+        }
+
+        /// A Huffman code: its first bit is the code's highest.
+        fn code(&mut self, code: u32, len: u32) {
+            self.put(code.reverse_bits() >> (32 - len), len);
+        }
+
+        /// A literal byte or length symbol (0-285) in deflate's fixed code.
+        fn sym(&mut self, s: u32) {
+            match s {
+                0..=143 => self.code(0x30 + s, 8),
+                144..=255 => self.code(0x190 + s - 144, 9),
+                256..=279 => self.code(s - 256, 7),
+                _ => self.code(0xc0 + s - 280, 8),
+            }
+        }
+    }
+
+    pub(super) const LEN_BASE: [u16; 29] =
+        [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    pub(super) const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    pub(super) const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577,
+    ];
+    pub(super) const DIST_EXTRA: [u8; 30] =
+        [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+    /// One deflate block in the fixed code, with LZ77 matches found through hash chains
+    /// (greedy, 32 tries). A C64 picture of 313 KB comes out at a few KB.
+    pub(super) fn deflate(data: &[u8]) -> Vec<u8> {
+        const WINDOW: usize = 32768;
+        const HASH: usize = 1 << 15;
+        let hash = |i: usize| ((data[i] as usize) << 10 ^ (data[i + 1] as usize) << 5 ^ data[i + 2] as usize) & (HASH - 1);
+        let mut head = vec![usize::MAX; HASH];
+        let mut prev = vec![usize::MAX; WINDOW];
+        let mut bits = Bits { out: Vec::new(), acc: 0, n: 0 };
+        bits.put(1, 1); // the last block
+        bits.put(1, 2); // fixed Huffman codes
+        let mut i = 0;
+        let insert = |i: usize, head: &mut Vec<usize>, prev: &mut Vec<usize>| {
+            if i + 2 < data.len() {
+                let h = hash(i);
+                prev[i % WINDOW] = head[h];
+                head[h] = i;
+            }
+        };
+        while i < data.len() {
+            let (mut best, mut dist) = (0, 0);
+            if i + 2 < data.len() {
+                let mut cand = head[hash(i)];
+                let max = (data.len() - i).min(258);
+                for _ in 0..32 {
+                    if cand == usize::MAX || i - cand > WINDOW - 1 {
+                        break;
+                    }
+                    let l = (0..max).take_while(|&k| data[cand + k] == data[i + k]).count();
+                    if l > best {
+                        (best, dist) = (l, i - cand);
+                        if l == max {
+                            break;
+                        }
+                    }
+                    let next = prev[cand % WINDOW];
+                    if next == usize::MAX || next >= cand {
+                        break;
+                    }
+                    cand = next;
+                }
+            }
+            if best >= 3 {
+                let c = LEN_BASE.iter().rposition(|&b| b as usize <= best).unwrap();
+                bits.sym(257 + c as u32);
+                bits.put((best - LEN_BASE[c] as usize) as u32, LEN_EXTRA[c] as u32);
+                let d = DIST_BASE.iter().rposition(|&b| b as usize <= dist).unwrap();
+                bits.code(d as u32, 5);
+                bits.put((dist - DIST_BASE[d] as usize) as u32, DIST_EXTRA[d] as u32);
+                for k in i..i + best {
+                    insert(k, &mut head, &mut prev);
+                }
+                i += best;
+            } else {
+                bits.sym(data[i] as u32);
+                insert(i, &mut head, &mut prev);
+                i += 1;
+            }
+        }
+        bits.sym(256);
+        if bits.n > 0 {
+            bits.out.push(bits.acc as u8);
+        }
+        bits.out
+    }
+
     pub fn encode(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
         let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
         for row in rgb.chunks(w as usize * 3) {
             raw.push(0);
             raw.extend_from_slice(row);
         }
-        // zlib stream with stored (uncompressed) deflate blocks
         let mut z = vec![0x78, 0x01];
-        let mut blocks = raw.chunks(65535).peekable();
-        while let Some(b) = blocks.next() {
-            z.push(if blocks.peek().is_none() { 1 } else { 0 });
-            z.extend_from_slice(&(b.len() as u16).to_le_bytes());
-            z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
-            z.extend_from_slice(b);
-        }
+        z.extend_from_slice(&deflate(&raw));
         let (mut a, mut b) = (1u32, 0u32);
         for &x in &raw {
             a = (a + x as u32) % 65521;
@@ -2633,6 +3197,126 @@ mod tests {
         let mut b = C64Bus::new(Roms::new(&[0; 8192], &[0; 8192], &[0; 4096]).unwrap());
         b.ram.fill(0);
         b
+    }
+
+    /// Inflate one deflate block in the fixed code (all `png::deflate` writes).
+    fn inflate_fixed(z: &[u8]) -> Vec<u8> {
+        let mut pos = 0usize;
+        let mut bit = |n: u32| -> u32 {
+            let mut v = 0;
+            for k in 0..n {
+                v |= ((z[pos / 8] >> (pos % 8)) as u32 & 1) << k;
+                pos += 1;
+            }
+            v
+        };
+        assert_eq!((bit(1), bit(2)), (1, 1), "one last block, fixed codes");
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            // the code's bits come highest first
+            let mut code = 0;
+            let mut len = 0;
+            let sym = loop {
+                code = code << 1 | bit(1);
+                len += 1;
+                match (len, code) {
+                    (7, 0..=0x17) => break code + 256,
+                    (8, 0x30..=0xbf) => break code - 0x30,
+                    (8, 0xc0..=0xc7) => break code - 0xc0 + 280,
+                    (9, 0x190..=0x1ff) => break code - 0x190 + 144,
+                    (9, _) => panic!("bad code"),
+                    _ => {}
+                }
+            };
+            match sym {
+                0..=255 => out.push(sym as u8),
+                256 => return out,
+                _ => {
+                    let c = (sym - 257) as usize;
+                    let l = png::LEN_BASE[c] as usize + bit(png::LEN_EXTRA[c] as u32) as usize;
+                    let d = (0..5).fold(0, |v, _| v << 1 | bit(1)) as usize;
+                    let dist = png::DIST_BASE[d] as usize + bit(png::DIST_EXTRA[d] as u32) as usize;
+                    for _ in 0..l {
+                        out.push(out[out.len() - dist]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_are_compressed_and_come_back_the_same() {
+        let mut data: Vec<u8> = Vec::new();
+        let mut r = 12345u32;
+        for k in 0..200_000u32 {
+            r = r.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            // runs, repeats far back (rows), and noise
+            data.push(match k % 1153 {
+                0..=400 => (k / 1153) as u8,
+                401..=800 => (r >> 16) as u8 & 3,
+                _ => (r >> 24) as u8,
+            });
+        }
+        for d in [&b""[..], b"a", b"abcabcabcabcabcabc", &data] {
+            let z = png::deflate(d);
+            assert_eq!(inflate_fixed(&z), d);
+        }
+        assert!(png::deflate(&vec![7; 313_616]).len() < 2000);
+    }
+
+    /// A CPU reset through the machine right after power-on costs the machine the same
+    /// seven cycles as the CPU (a bare `cpu.reset` there would leave the bus behind), and
+    /// the two clocks stay together after it.
+    #[test]
+    fn a_cpu_reset_through_the_machine_keeps_both_clocks_together() {
+        let mut m = C64::new(Roms::new(&[0; 8192], &[0; 8192], &[0; 4096]).unwrap());
+        let (clock, cycles) = (m.bus.clock, m.cpu.processor_cycles);
+        m.reset_cpu();
+        assert_eq!((m.bus.clock - clock, m.cpu.processor_cycles - cycles), (7, 7));
+        assert_eq!(m.cpu.pc, 0); // the zeroed KERNAL's vector
+        m.step(); // BRK ($00 reads the port's direction register, 0)
+        assert_eq!(m.bus.clock - clock, m.cpu.processor_cycles - cycles);
+        // py65's reset charges nothing, on either clock
+        m.cpu.real_chip = false;
+        let clock = m.bus.clock;
+        m.reset_cpu();
+        assert_eq!((m.bus.clock, m.cpu.processor_cycles), (clock, 0));
+    }
+
+    /// The `io` bank reads the chips as the CPU would with I/O banked in: colour RAM with
+    /// the VIC's byte in its upper bits, $DE00 the VIC's byte.
+    #[test]
+    fn the_io_bank_reads_as_a_cpu_read_does() {
+        let mut b = bus();
+        b.ram[..0x4000].fill(0xab); // whatever the VIC reads in this cycle
+        b.color[0] = 5;
+        b.write(1, 0x37);
+        let (color, open) = (b.read_copy(0xd800), b.read_copy(0xde00));
+        assert_eq!((color, open), (0xa5, 0xab));
+        b.write(1, 0x33);
+        assert_eq!((b.read_copy_bank(Bank::Io, 0xd800), b.read_copy_bank(Bank::Io, 0xde00)), (color, open));
+        assert_eq!(b.peek_bank(Bank::Io, 0xd800), 5);
+    }
+
+    #[test]
+    fn typed_keys_wait_in_a_queue_until_the_buffer_is_empty() {
+        let mut b = bus();
+        // nothing goes in while the KERNAL is still starting
+        b.queue_keys(b"LOAD\"LOADER\",8,1\r");
+        b.tick(KEYS_FROM - CYCLES_PER_FRAME / 2);
+        assert_eq!((b.ram[0xc6], b.key_queue.len()), (0, 17));
+        b.tick(2 * CYCLES_PER_FRAME);
+        assert_eq!((b.ram[0xc6], &b.ram[0x277..0x281]), (10, &b"LOAD\"LOADE"[..]));
+        // the program reads them; the rest goes in at the next frame start, not before
+        b.ram[0xc6] = 0;
+        b.tick(100);
+        assert_eq!(b.ram[0xc6], 0);
+        b.tick(CYCLES_PER_FRAME);
+        assert_eq!((b.ram[0xc6], &b.ram[0x277..0x27e]), (7, &b"R\",8,1\r"[..]));
+        // nothing is overwritten while the buffer holds keys
+        b.queue_keys(b"X");
+        b.tick(2 * CYCLES_PER_FRAME);
+        assert_eq!((b.ram[0xc6], b.key_queue.len()), (7, 1));
     }
 
     #[test]
@@ -2708,20 +3392,108 @@ mod tests {
     }
 
     #[test]
-    fn raster_compare_write_on_current_line_fires_once_per_line() {
+    fn raster_compare_fires_on_its_rising_edge() {
         let mut b = bus();
+        b.vic_latch = 0;
         b.tick(CYCLES_PER_LINE * 100 + 5);
         assert_eq!(b.line, 100);
         b.write(0xd012, 100);
+        b.tick(1); // compared from the next cycle
         assert_eq!(b.peek(0xd019) & 1, 1);
         b.write(0xd019, 1);
-        b.write(0xd012, 100); // same line again: no second hit
+        b.write(0xd012, 100); // still matching: no edge
+        b.tick(1);
         assert_eq!(b.peek(0xd019) & 1, 0);
-        b.write(0xd012, 101); // away and back within the line: still no second hit
+        b.write(0xd012, 101); // away and back in the same cycle: never compared, no edge
         b.write(0xd012, 100);
+        b.tick(1);
         assert_eq!(b.peek(0xd019) & 1, 0);
-        b.tick(CYCLES_PER_FRAME); // next frame, same line
+        b.write(0xd012, 101); // away for a cycle, then back: an edge, a second interrupt
+        b.tick(1);
+        b.write(0xd012, 100);
+        b.tick(1);
         assert_eq!(b.peek(0xd019) & 1, 1);
+        // matching up to the line's last cycle, then the next line's number: no edge
+        b.write(0xd019, 1);
+        b.tick(CYCLES_PER_LINE - 1 - b.line_cycle);
+        b.write(0xd012, 101);
+        b.tick(2);
+        assert_eq!((b.line, b.peek(0xd019) & 1), (101, 0));
+        b.tick(CYCLES_PER_FRAME); // next frame, line 101 again
+        assert_eq!(b.peek(0xd019) & 1, 1);
+    }
+
+    /// Two one-pixel sprites overlapping at (x, y), sprite data at $3000.
+    fn sprite_pair(b: &mut C64Bus, y: u8, x: u8) {
+        b.write(0xd018, 0x18);
+        b.write(0xd015, 3);
+        for s in 0..2 {
+            b.write(0xd000 + 2 * s, x);
+            b.write(0xd001 + 2 * s, y);
+            b.ram[0x7f8 + s as usize] = 0xc0;
+        }
+        b.ram[0x3000] = 0x80;
+    }
+
+    fn tick_to(b: &mut C64Bus, line: u64, cycle: u64) {
+        while b.clock < line * CYCLES_PER_LINE + cycle {
+            b.tick(1);
+        }
+    }
+
+    #[test]
+    fn a_collision_acknowledged_mid_line_raises_nothing_more() {
+        // the collision is drawn in line 101's cycle 26: by cycle 40 it is latched, and
+        // its acknowledgement leaves no interrupt for the line's end
+        let mut b = bus();
+        sprite_pair(&mut b, 100, 100);
+        b.write(0xd01a, 4);
+        tick_to(&mut b, 101, 40);
+        b.exact = true;
+        assert_eq!(b.read(0xd019) & 4, 4);
+        b.write(0xd019, 4);
+        tick_to(&mut b, 102, 1);
+        assert_eq!(b.read(0xd019) & 4, 0);
+        assert!(!b.irq_line());
+    }
+
+    #[test]
+    fn late_detection_keeps_an_earlier_acknowledgement() {
+        // detection starts only when the interrupt is enabled, after the program
+        // acknowledged it: the replayed collision fills $D01E but raises nothing
+        let mut b = bus();
+        sprite_pair(&mut b, 100, 100);
+        tick_to(&mut b, 130, 10);
+        b.write(0xd015, 0);
+        b.write(0xd019, 4);
+        b.tick(6);
+        b.write(0xd01a, 4);
+        assert!(!b.irq_line());
+        assert_eq!(b.read(0xd01e), 3);
+    }
+
+    #[test]
+    fn line_0_compares_in_its_second_cycle() {
+        let mut b = bus();
+        b.write(0xd012, 0);
+        b.tick(CYCLES_PER_LINE); // off line 0
+        while (b.line, b.line_cycle) != (0, 0) {
+            b.tick(1);
+        }
+        b.write(0xd019, 1);
+        assert_eq!(b.peek(0xd019) & 1, 0, "cycle 0 still compares 311");
+        b.write(0xd019, 1); // an acknowledgement now does not stop it
+        b.tick(1);
+        assert_eq!(b.peek(0xd019) & 1, 1);
+        // a new compare value written in cycle 0 is the one compared in cycle 1
+        b.write(0xd019, 1);
+        b.tick(CYCLES_PER_FRAME - 1);
+        assert_eq!(b.line_cycle, 0);
+        b.write(0xd012, 10);
+        b.tick(2);
+        assert_eq!(b.peek(0xd019) & 1, 0);
+        // power-on: line 0 matches compare 0 at once
+        assert_eq!(bus().peek(0xd019) & 1, 1);
     }
 
     #[test]
@@ -3109,6 +3881,23 @@ mod tests {
     }
 
     #[test]
+    fn cia2_port_a_without_a_drive_reads_as_vices() {
+        let mut b = bus();
+        assert_eq!(b.peek(0xdd00), 0xff, "power-up: VICE's bus copy is all ones");
+        assert_eq!(b.read(0xdd00), 0xff);
+        b.write(0xdd02, 0xff);
+        b.write(0xdd00, 0x07);
+        // CLK IN and DATA IN are the released outputs, ORed over the output latch
+        assert_eq!(b.read(0xdd00), 0xc7);
+        assert_eq!(b.peek(0xdd00), 0xc7);
+        b.write(0xdd00, 0x37);
+        assert_eq!(b.read(0xdd00), 0x37);
+        b.write(0xdd02, 0x3f);
+        b.write(0xdd00, 0x17);
+        assert_eq!((b.read(0xdd00), b.peek(0xdd00)), (0x97, 0x97));
+    }
+
+    #[test]
     fn floating_port_bits_keep_their_last_level() {
         let mut b = bus();
         b.write(0, 0xff);
@@ -3349,6 +4138,53 @@ mod tests {
         assert_eq!((m.cpu.a, m.bus.line, m.bus.line_cycle), (106, 106, 3));
     }
 
+    #[test]
+    fn the_shown_text_follows_the_character_set_the_vic_reads() {
+        // a character ROM whose glyphs are all different: glyph c of set s is [s, c, c, ..]
+        let mut chargen = [0u8; 4096];
+        for (i, b) in chargen.iter_mut().enumerate() {
+            *b = if i % 8 == 0 { (i >> 11) as u8 } else { (i >> 3) as u8 };
+        }
+        let mut m = C64::new(Roms::new(&[0; 8192], &[0; 8192], &chargen).unwrap());
+        m.bus.ram[0x0400..0x0403].copy_from_slice(&[18, 69, 32]); // "rE " in the lower-case set
+        m.bus.write(0xdd02, 0x03);
+        m.bus.write(0xdd00, 0x03); // VIC bank 0
+        let text = |m: &C64| (m.screen_text()[..3].to_string(), m.screen_text_shown()[..3].to_string());
+        m.bus.write(0xd018, 0x14); // screen $0400, ROM upper-case set
+        assert_eq!(text(&m), ("rE ".into(), "R. ".into()));
+        m.bus.write(0xd018, 0x16); // ROM lower-case set
+        assert_eq!(text(&m), ("rE ".into(), "rE ".into()));
+        m.bus.ram[0x2000..0x2800].copy_from_slice(&chargen[..0x800]);
+        m.bus.write(0xd018, 0x18); // a copy of the upper-case set in RAM at $2000
+        assert_eq!(text(&m), ("rE ".into(), "R. ".into()));
+        m.bus.ram[0x2008..0x2008 + 13 * 8].fill(0x55); // half its letters redrawn: a font of its own
+        assert_eq!(text(&m), ("rE ".into(), "rE ".into()));
+    }
+
+    #[test]
+    fn a_clone_runs_on_as_the_original_does_and_run_until_pc_stops_there() {
+        // INC $3000; JMP $1000
+        let mut m = machine(&[0xee, 0x00, 0x30, 0x4c, 0x00, 0x10]);
+        m.bus.sid.start_audio(44_100);
+        m.run_until(10_000);
+        let mut c = m.clone();
+        assert!(c.bus.sid.audio.is_some(), "the clone keeps the sound renderer");
+        m.run_until(60_000);
+        c.run_until(60_000);
+        assert_eq!((c.bus.clock, c.cpu.pc, c.cpu.p, c.bus.ram[0x3000]), (m.bus.clock, m.cpu.pc, m.cpu.p, m.bus.ram[0x3000]));
+        assert!(c.bus.ram[..] == m.bus.ram[..]);
+        assert_eq!(c.bus.sid.audio.as_ref().unwrap().samples, m.bus.sid.audio.as_ref().unwrap().samples);
+        let at = m.run_until_pc(0x1003, m.bus.clock + 100).unwrap();
+        assert_eq!((m.cpu.pc, at), (0x1003, m.bus.clock));
+        assert_eq!(m.run_until_pc(0x1003, m.bus.clock + 100), Ok(at), "already there");
+        // the JMP at $1003 takes 3 cycles: $1000 is reached after a deadline 1 cycle away
+        assert!(m.run_until_pc(0x1000, m.bus.clock + 1).is_err());
+        assert_eq!(m.cpu.pc, 0x1000);
+        let t = m.bus.clock;
+        assert_eq!(m.run_until_pc(0x1003, t + 6), Ok(t + 6), "a deadline met exactly counts");
+        assert!(m.run_until_pc(0x1234, m.bus.clock + 100).is_err());
+    }
+
     /// A machine with a program at $1000, the timer interrupt of CIA 1 enabled and I clear.
     fn machine(program: &[u8]) -> C64 {
         let mut m = C64::new(Roms::new(&[0; 8192], &[0; 8192], &[0; 4096]).unwrap());
@@ -3418,6 +4254,7 @@ mod tests {
         for (double, pending_after) in [(false, true), (true, false)] {
             let mut m = C64::new(Roms::new(&[0; 8192], &[0; 8192], &[0; 4096]).unwrap());
             m.bus.ram.fill(0);
+            m.cpu.real_chip = false; // py65's core, where the double write is a switch
             m.cpu.rmw_double_write = double;
             m.bus.ram[0x1000..0x1003].copy_from_slice(&[0x0e, 0x19, 0xd0]); // ASL $D019
             m.cpu.pc = 0x1000;
@@ -4055,9 +4892,10 @@ mod edge_probes {
     }
 
     /// A badline begun by a $D011 write in BASIC ROM's last bytes: the three $FF characters
-    /// take their colour from what the CPU reads next, the ROM's opcode (not the RAM under it).
+    /// take their colour from the RAM under the ROM at the CPU's next opcode, as in VICE
+    /// (`tests/data/vice/latecol`), not from the ROM byte the CPU reads.
     #[test]
-    fn late_badline_colour_comes_from_the_visible_opcode() {
+    fn late_badline_colour_comes_from_the_ram_at_the_next_opcode() {
         let mut s = m(&[]);
         s.bus.roms = Roms::new(&[0; 8192], &[0xea; 8192], &[0; 4096]).unwrap();
         s.bus.write(1, 0x37);
@@ -4069,7 +4907,7 @@ mod edge_probes {
         s.step();
         s.step(); // the next opcode fetch waits for the VIC
         assert_eq!(s.bus.vl.codes[7..10], [0xff; 3]);
-        assert_eq!(s.bus.vl.colors[7..10], [0xa; 3]);
+        assert_eq!(s.bus.vl.colors[7..10], [7; 3]);
     }
 
     /// A CIA line that is low, an ICR read, and a new interrupt in the same cycle: the line

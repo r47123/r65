@@ -257,9 +257,11 @@ pub(crate) struct Draw {
     /// A colour register the CPU wrote (VICE's `vicii.last_color_reg`): 0xff = none.
     written_reg: u8,
     written_value: u8,
-    /// Collisions found on the line being drawn.
+    /// Collisions found on the line being drawn, and by the draw of each of its cycles.
     pub ss: u8,
     pub sb: u8,
+    ss_at: [u8; 63],
+    sb_at: [u8; 63],
 }
 
 impl Draw {
@@ -305,6 +307,8 @@ impl Draw {
             written_value: 0,
             ss: 0,
             sb: 0,
+            ss_at: [0; 63],
+            sb_at: [0; 63],
         };
         d.restart(rec);
         d
@@ -343,8 +347,7 @@ impl Draw {
     /// Draw raster line `line` from its record: PIC_W pixels into `out` (if given); the
     /// sprite collisions found are left in `ss` and `sb`.
     pub fn line(&mut self, line: u16, rec: &LineRec, mut out: Option<&mut [u8]>) {
-        self.ss = 0;
-        self.sb = 0;
+        let (mut ss, mut sb) = (0, 0);
         self.regs = rec.regs;
         self.border = rec.border;
         let writes = &rec.writes[..rec.nw as usize];
@@ -358,7 +361,12 @@ impl Draw {
             self.border.edges(k, line, r11, r16);
             let f = FLAGS[(k + 62) % 63];
             self.graphics8(f, k, rec);
+            self.ss = 0;
+            self.sb = 0;
             self.sprites8(f, rec);
+            (self.ss_at[k], self.sb_at[k]) = (self.ss, self.sb);
+            ss |= self.ss;
+            sb |= self.sb;
             self.border8();
             self.colors8(k, out.as_deref_mut());
             self.border.rows(k, line, r11);
@@ -368,6 +376,15 @@ impl Draw {
             self.store(writes[w].1, writes[w].2);
             w += 1;
         }
+        (self.ss, self.sb) = (ss, sb);
+    }
+
+    /// The collisions (sprite-sprite, sprite-background) found by the draws of cycles
+    /// `from..to` of the line drawn last.
+    pub fn found(&self, from: usize, to: usize) -> (u8, u8) {
+        let to = to.min(63);
+        let or = |at: &[u8; 63]| at.get(from..to).map_or(0, |a| a.iter().fold(0, |m, &b| m | b));
+        (or(&self.ss_at), or(&self.sb_at))
     }
 
     // ------------------------------------------------------------ graphics

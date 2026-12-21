@@ -795,6 +795,11 @@ mod tests {
         m.irq(&mut bus);
         m.nmi(&mut bus);
         assert_eq!(m.pc, 0x1235, "a stopped CPU takes no interrupts");
+        // leaving real-chip mode does not start it again
+        m.real_chip = false;
+        bus.trace.clear();
+        assert_eq!(m.step(&mut bus), 0x02);
+        assert_eq!((m.pc, &bus.trace[..]), (0x1235, &[(0xffff, 0xa0, false)][..]));
         m.reset(&mut bus);
         assert!(!m.jammed);
     }

@@ -17,12 +17,22 @@
 //! frame begins when the raster reaches line 0. Only whole frames are counted.
 //!
 //! Labels: acme's symbol list (`acme -l FILE`: `name = $0810`) or VICE's format (`acme
-//! --vicelabels FILE`, Oscar64's `.lbl`: `al C:0810 .name`). The first label at an
-//! address names it. A few KERNAL routines have names built in, used while the KERNAL
-//! is banked in.
+//! --vicelabels FILE`, Oscar64's `.lbl`, cc65's `cl65 -g -Ln FILE`: `al C:0810 .name`).
+//! The first label at an address names it, but a name the compiler made up (cc65's
+//! `L0193`, `__HEADER_LAST__`) only when the address has no other; a `JMP` to such a
+//! label is a loop, not a tail call. A few KERNAL routines have names built in, used
+//! while the KERNAL is banked in.
 
 use crate::c64::{C64, CYCLES_PER_FRAME};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+
+/// A name a compiler or linker made up: cc65's local labels (`L0193`) and segment
+/// symbols (`__HEADER_LAST__`).
+fn generated(name: &str) -> bool {
+    (name.len() == 5 && name.starts_with('L') && name[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        || (name.len() > 4 && name.starts_with("__") && name.ends_with("__"))
+}
 
 /// Label names by address.
 #[derive(Default, Debug)]
@@ -81,7 +91,17 @@ impl Labels {
             if v > 0xffff {
                 continue; // a constant, not an address
             }
-            l.exact.entry(v as u16).or_insert_with(|| name.clone());
+            // a name of the programmer's wins over one the compiler made up
+            match l.exact.entry(v as u16) {
+                Entry::Occupied(mut e) => {
+                    if generated(e.get()) && !generated(&name) {
+                        e.insert(name.clone());
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(name.clone());
+                }
+            }
             l.sorted.push((v as u16, name));
         }
         l.sorted.sort_by_key(|&(a, _)| a); // stable: the first label at an address stays first
@@ -90,6 +110,24 @@ impl Labels {
 
     pub fn len(&self) -> usize {
         self.exact.len()
+    }
+
+    /// The address of a label.
+    pub fn addr(&self, name: &str) -> Option<u16> {
+        self.sorted.iter().find(|(_, n)| n == name).map(|&(a, _)| a)
+    }
+
+    /// The name of an address: its first label, but one the compiler made up (cc65's
+    /// `L0193`, `__HEADER_LAST__`) only when it has no other.
+    pub fn at(&self, addr: u16) -> Option<&str> {
+        self.exact.get(&addr).map(String::as_str)
+    }
+
+    /// Every labelled address with its name (as `at` gives it), in address order.
+    pub fn names(&self) -> impl Iterator<Item = (u16, &str)> {
+        let mut v: Vec<(u16, &str)> = self.exact.iter().map(|(&a, n)| (a, n.as_str())).collect();
+        v.sort_unstable_by_key(|&(a, _)| a);
+        v.into_iter()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -146,9 +184,9 @@ struct Routine {
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     r: usize,
-    /// SP right after the entry; the routine has ended once SP is above it. The bottom
-    /// frame uses 0x100 and never ends.
-    sp: u16,
+    /// SP right after the entry, unwrapped (`Profiler::lsp`); the routine has ended once
+    /// SP is above it. The bottom frame's never ends.
+    sp: i64,
     /// Since when its inclusive time is not yet counted.
     since: u64,
     /// Entered by an interrupt: the frames below it are paused while it runs.
@@ -181,6 +219,9 @@ pub struct Profiler {
     touched: Vec<usize>,
     pub frames: u64,
     first: Option<u64>,
+    /// The CPU's SP unwrapped: it moves by what each instruction pushes or pulls, so a
+    /// call that wraps SP from $00 to $FF still nests (TXS sets it within its page).
+    lsp: i64,
 }
 
 impl Profiler {
@@ -191,7 +232,7 @@ impl Profiler {
             labels,
             routines: vec![Routine::default()],
             index: HashMap::new(),
-            stack: vec![Frame { r: 0, sp: 0x100, since: m.bus.clock, irq: false }],
+            stack: vec![Frame { r: 0, sp: i64::MAX, since: m.bus.clock, irq: false }],
             start_frame: m.bus.frame,
             from,
             frame: m.bus.frame,
@@ -199,6 +240,7 @@ impl Profiler {
             touched: Vec::new(),
             frames: 0,
             first: None,
+            lsp: m.cpu.sp as i64,
         }
     }
 
@@ -245,7 +287,7 @@ impl Profiler {
         }
     }
 
-    fn enter(&mut self, addr: u16, rom: bool, sp: u16, now: u64, irq: bool) {
+    fn enter(&mut self, addr: u16, rom: bool, sp: i64, now: u64, irq: bool) {
         if irq {
             self.accrue_running(now); // they pause
         }
@@ -323,42 +365,61 @@ impl Profiler {
         }
     }
 
-    /// Run one `C64::step` and account for it.
-    pub fn step(&mut self, m: &mut C64) {
+    /// Close the frame that has ended, if the machine is in a new one: before `report`,
+    /// so a run that stops right at a frame's end counts that frame.
+    pub fn finish(&mut self, m: &C64) {
         if m.bus.frame != self.frame {
             self.frame_ended(m.bus.clock, m.bus.frame);
             self.frame = m.bus.frame;
         }
+    }
+
+    /// Run one `C64::step` and account for it.
+    pub fn step(&mut self, m: &mut C64) {
+        self.finish(m);
         let jammed = m.cpu.jammed;
-        let pc0 = m.cpu.pc;
+        let (pc0, sp0) = (m.cpu.pc, m.cpu.sp);
+        // SP moved by at most three bytes either way (or TXS): unwrap it
+        let moved = |lsp: i64, to: u8| lsp + to.wrapping_sub(sp0) as i8 as i64;
         let op = m.bus.peek(pc0);
         let operand = m.bus.peek(pc0.wrapping_add(1)) as u16 | (m.bus.peek(pc0.wrapping_add(2)) as u16) << 8;
         let t0 = m.bus.clock;
         m.step();
         let t1 = m.bus.clock;
         if jammed || m.cpu.jammed {
+            self.lsp = moved(self.lsp, m.cpu.sp);
             self.spend(t1 - t0);
             return;
         }
         let entered = m.entry_at != u64::MAX;
         let t_ins = if entered { m.entry_at } else { t1 };
-        let (pc1, sp1) = (m.cpu.pc, m.cpu.sp as u16);
+        let (pc1, sp1) = (m.cpu.pc, m.cpu.sp);
         if op == 0x00 {
             // BRK is an interrupt entry: its cycles are the handler's
-            self.enter(pc1, m.bus.in_rom(pc1), sp1, t0, true);
+            self.lsp = moved(self.lsp, sp1);
+            self.enter(pc1, m.bus.in_rom(pc1), self.lsp, t0, true);
             self.spend(t1 - t0);
             return;
         }
         self.spend(t_ins - t0);
         // SP after the instruction, before an interrupt entry's three pushes
-        let sp = if entered { (sp1 + 3) & 0xff } else { sp1 };
+        let sp_ins = if entered { sp1.wrapping_add(3) } else { sp1 };
+        let sp = if op == 0x9a { self.lsp.div_euclid(0x100) * 0x100 + sp_ins as i64 } else { moved(self.lsp, sp_ins) };
+        self.lsp = if entered { sp - 3 } else { sp };
         while self.stack.last().unwrap().sp < sp {
             self.leave(t_ins);
         }
         match op {
-            0x20 => self.enter(operand, m.bus.in_rom(operand), sp, t_ins, false),
+            0x20 => {
+                // where the CPU went: JSR reads its high byte after its pushes, which can
+                // change it (a JSR at $01FD)
+                let target = if entered { operand & 0xff | (m.bus.peek(pc0.wrapping_add(2)) as u16) << 8 } else { pc1 };
+                self.enter(target, m.bus.in_rom(target), sp, t_ins, false)
+            }
             0x4c | 0x6c => {
-                let target = if op == 0x4c {
+                let target = if !entered {
+                    pc1
+                } else if op == 0x4c {
                     operand
                 } else {
                     let hi = (operand & 0xff00) | (operand.wrapping_add(1) & 0xff);
@@ -367,7 +428,8 @@ impl Profiler {
                 let rom = m.bus.in_rom(target);
                 let top = &self.routines[self.stack.last().unwrap().r];
                 let same = top.addr == target && top.rom == rom && self.stack.last().unwrap().r != 0;
-                if !same && self.labels.exact(target, rom).is_some() {
+                // a jump to a made-up label is a loop or a branch inside the routine
+                if !same && self.labels.exact(target, rom).is_some_and(|n| !generated(n)) {
                     // the jump's own cycles were the caller's
                     self.replace_top(target, rom, t_ins);
                 }
@@ -375,7 +437,7 @@ impl Profiler {
             _ => {}
         }
         if entered {
-            self.enter(pc1, m.bus.in_rom(pc1), sp1, t_ins, true);
+            self.enter(pc1, m.bus.in_rom(pc1), self.lsp, t_ins, true);
             self.spend(t1 - t_ins);
         }
     }
@@ -500,6 +562,56 @@ mod tests {
 
     fn near(a: u64, b: u64, slack: u64) -> bool {
         a.abs_diff(b) <= slack
+    }
+
+    #[test]
+    fn made_up_names_give_way_and_jumps_to_them_are_no_calls() {
+        let labels = "main = $1000\nL1012 = $1012\nsub = $1010\nloop = $1012\n__HEADER_LAST__ = $1100\n";
+        let l = Labels::parse(labels).unwrap();
+        assert_eq!(l.at(0x1012), Some("loop"));
+        assert_eq!(l.at(0x1100), Some("__HEADER_LAST__"));
+        assert_eq!((l.addr("L1012"), l.addr("sub"), l.addr("nope")), (Some(0x1012), Some(0x1010), None));
+        // main: JSR sub; JMP main
+        // sub:  LDX #3; L1012: DEX; BEQ +3; JMP L1012; RTS
+        let labels = "main = $1000\nsub = $1010\nL1012 = $1012\n";
+        let (mut m, mut p) = machine(
+            &[(0x1000, &[0x20, 0x10, 0x10, 0x4c, 0x00, 0x10]), (0x1010, &[0xa2, 0x03, 0xca, 0xf0, 0x03, 0x4c, 0x12, 0x10, 0x60])],
+            labels,
+        );
+        run(&mut m, &mut p, 3);
+        let names: Vec<String> = p.rows().into_iter().map(|r| r.name).collect();
+        assert!(names.contains(&"sub".to_string()) && !names.contains(&"L1012".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn calls_nest_across_the_stack_pointers_wrap() {
+        // main at $1000 with SP $01: JSR sub (SP wraps to $FF); sub: RTS; JMP main
+        let (mut m, mut p) = machine(&[(0x1000, &[0x20, 0x00, 0x20, 0x4c, 0x00, 0x10]), (0x2000, &[0x60])], "main = $1000\nsub = $2000\n");
+        m.cpu.sp = 0x01;
+        p.lsp = 0x01;
+        for _ in 0..30 {
+            p.step(&mut m);
+            assert!(p.depth() <= 2, "depth {} at ${:04x}", p.depth(), m.cpu.pc);
+        }
+        // TXS starts over within the page: frames above the new SP end
+        let (mut m, mut p) = machine(&[(0x1000, &[0x20, 0x00, 0x20]), (0x2000, &[0xa2, 0xff, 0x9a, 0x4c, 0x05, 0x20])], "main = $1000\nsub = $2000\n");
+        for _ in 0..4 {
+            p.step(&mut m);
+        }
+        assert_eq!((p.depth(), m.cpu.sp), (1, 0xff));
+    }
+
+    #[test]
+    fn a_call_goes_where_the_cpu_went() {
+        // JSR $2000 at $01FD with SP $FF: its pushes overwrite its high byte ($01FF) with
+        // $01, the return address' high byte, so the CPU goes to $0100
+        let (mut m, mut p) = machine(&[(0x01fd, &[0x20, 0x00, 0x20]), (0x0100, &[0x4c, 0x00, 0x01])], "here = $0100\nthere = $2000\n");
+        m.cpu.pc = 0x01fd;
+        p.step(&mut m);
+        assert_eq!(m.cpu.pc, 0x0100);
+        run(&mut m, &mut p, 2);
+        let names: Vec<String> = p.rows().into_iter().map(|r| r.name).collect();
+        assert!(names.contains(&"here".to_string()) && !names.contains(&"there".to_string()), "{names:?}");
     }
 
     #[test]

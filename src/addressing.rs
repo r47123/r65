@@ -116,15 +116,28 @@ pub(crate) fn py_int(s: &str, base: u32) -> Option<PyInt> {
     if last_underscore {
         return None; // trailing underscore
     }
+    // Python refuses more than 4,300 digits (`sys.int_info.default_max_str_digits`)
+    // except in bases that are powers of two
+    if !base.is_power_of_two() && digits.len() > PY_MAX_STR_DIGITS {
+        return None;
+    }
     let mut value: Option<i128> = Some(0);
     for &d in &digits {
         value = value.and_then(|v| v.checked_mul(base as i128)).and_then(|v| v.checked_add(d as i128));
     }
     Some(match value {
         Some(v) => PyInt::Small(if neg { -v } else { v }),
+        // Python cannot print a number of more decimal digits than its limit either
+        None if (digits.len() as f64) * (base as f64).log10() > PY_MAX_STR_DIGITS as f64 + 1.0 => {
+            PyInt::Big(format!("(a number of more than {PY_MAX_STR_DIGITS} decimal digits)"))
+        }
         None => PyInt::Big(format!("{}{}", if neg { "-" } else { "" }, to_decimal(&digits, base))),
     })
 }
+
+/// Python's limit on the digits of an int read or printed in a base that is not a power
+/// of two.
+const PY_MAX_STR_DIGITS: usize = 4300;
 
 /// Digits in a base as decimal text, of any length.
 fn to_decimal(digits: &[u32], base: u32) -> String {
@@ -156,6 +169,9 @@ pub struct AddressParser {
     pub radix: u32,
     maxwidth: u32,
     labels: Vec<(String, i128)>,
+    /// Index into `labels` by name, and of the first label at each address.
+    by_name: std::collections::HashMap<String, usize>,
+    by_address: std::collections::HashMap<i128, usize>,
 }
 
 impl Default for AddressParser {
@@ -167,7 +183,13 @@ impl Default for AddressParser {
 impl AddressParser {
     /// 16-bit addresses, radix 16, no labels (py65's defaults).
     pub fn new() -> Self {
-        AddressParser { radix: 16, maxwidth: 16, labels: Vec::new() }
+        AddressParser {
+            radix: 16,
+            maxwidth: 16,
+            labels: Vec::new(),
+            by_name: Default::default(),
+            by_address: Default::default(),
+        }
     }
 
     /// py65's `AddressParser(maxwidth, radix, labels)`: every label's address is checked
@@ -210,27 +232,47 @@ impl AddressParser {
     /// order, as a Python dict entry does). Not checked against `maxwidth`.
     pub fn set_label(&mut self, name: &str, address: u64) {
         let address = address as i128;
-        match self.labels.iter_mut().find(|(n, _)| n == name) {
-            Some(entry) => entry.1 = address,
-            None => self.labels.push((name.to_string(), address)),
+        match self.by_name.get(name) {
+            Some(&i) => {
+                self.labels[i].1 = address;
+                self.reindex();
+            }
+            None => {
+                let i = self.labels.len();
+                self.labels.push((name.to_string(), address));
+                self.by_name.insert(name.to_string(), i);
+                self.by_address.entry(address).or_insert(i);
+            }
         }
     }
 
     /// Remove a label; false if there was none.
     pub fn remove_label(&mut self, name: &str) -> bool {
-        let before = self.labels.len();
-        self.labels.retain(|(n, _)| n != name);
-        self.labels.len() != before
+        let Some(i) = self.by_name.get(name).copied() else {
+            return false;
+        };
+        self.labels.remove(i);
+        self.reindex();
+        true
+    }
+
+    fn reindex(&mut self) {
+        self.by_name.clear();
+        self.by_address.clear();
+        for (i, (n, a)) in self.labels.iter().enumerate() {
+            self.by_name.insert(n.clone(), i);
+            self.by_address.entry(*a).or_insert(i);
+        }
     }
 
     /// The address of a label.
     pub fn address_for(&self, label: &str) -> Option<i128> {
-        self.labels.iter().find(|(n, _)| n == label).map(|&(_, a)| a)
+        self.by_name.get(label).map(|&i| self.labels[i].1)
     }
 
     /// The first label (in the order added) at an address.
     pub fn label_for(&self, address: i128) -> Option<&str> {
-        self.labels.iter().find(|&&(_, a)| a == address).map(|(n, _)| n.as_str())
+        self.by_address.get(&address).map(|&i| self.labels[i].0.as_str())
     }
 
     /// A label or number as an address (py65's `number`).
@@ -367,5 +409,26 @@ mod tests {
         assert_eq!(p.number("top+1"), Err(AddressError::Overflow("18446744073709551616".into())));
         assert_eq!(p.number("top-$10"), Ok(u64::MAX as i128 - 16));
         assert_eq!(py_int("-123456789012345678901234567890123456789", 16), Some(PyInt::Big("-6495562831695638750381182724034531561381914505".into())));
+    }
+
+    #[test]
+    fn long_inputs_stay_linear_and_follow_pythons_digit_limit() {
+        let mut p = AddressParser::new();
+        for i in 0..40_000 {
+            p.set_label(&format!("l{i:05}"), i);
+        }
+        assert_eq!(p.address_for("l39999"), Some(39_999));
+        assert_eq!(p.label_for(7), Some("l00007"));
+        p.set_label("l00007", 9);
+        assert_eq!(p.label_for(7), None);
+        assert_eq!(p.label_for(9), Some("l00007"), "the first label in the order added");
+        assert!(p.remove_label("l00007"));
+        assert_eq!(p.label_for(9), Some("l00009"));
+        // 4,300 decimal digits are read, 4,301 are not (powers of two have no limit)
+        assert_eq!(py_int(&"0".repeat(4300), 10), Some(PyInt::Small(0)));
+        assert_eq!(py_int(&"0".repeat(4301), 10), None);
+        assert!(matches!(py_int(&"f".repeat(40_000), 16), Some(PyInt::Big(_))));
+        let a = crate::assembler::Assembler::new();
+        assert!(a.assemble(&format!("LDA {},Z", "x".repeat(40_000)), 0).is_err());
     }
 }

@@ -5,11 +5,21 @@
 #   tools/fetch-testdata.sh          both
 #   tools/fetch-testdata.sh klaus    Klaus Dormann's 6502 functional test (GPL-3.0)
 #   tools/fetch-testdata.sh lorenz   Wolfgang Lorenz's C64 emulator test suite (public
-#                                    domain; VICE's maintained copy, 262 programs)
+#                                    domain; VICE's maintained copy, 262 programs);
+#                                    needs VICE's c1541 to unpack the disk images
+#
+# Without the data the tests that need it pass with a "SKIPPED: ..." line in the
+# `cargo test` output; R65_REQUIRE_KLAUS=1 / R65_REQUIRE_LORENZ=1 make them fail instead.
 set -eu
 cd "$(dirname "$0")/.."
 what=${1:-all}
+case "$what" in
+  all|klaus|lorenz) ;;
+  *) sed -n '2,/^set -eu/p' "$0" | sed '$d' >&2; exit 2 ;;
+esac
 mkdir -p testdata
+# a download, check or unpacking that fails leaves nothing half done behind
+trap 'rm -rf testdata/6502_functional_test.bin.part testdata/lorenz.part' EXIT
 
 if [ "$what" = all ] || [ "$what" = klaus ]; then
   COMMIT=7954e2dbb49c469ea286070bf46cdd71aeb29e4b

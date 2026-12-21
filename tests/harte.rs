@@ -17,6 +17,8 @@
 //! The converted files are checked against tools/harte_bin.sha256 before use. If some are
 //! there and others missing, the test fails; only a missing set skips it.
 
+mod common;
+
 use r65::{Bus, Mpu};
 use std::path::PathBuf;
 
@@ -152,10 +154,10 @@ fn load_all() -> Option<Vec<Vec<Case>>> {
     let dir = data_dir();
     let present = (0..=255u8).filter(|op| dir.join(format!("{op:02x}.bin")).exists()).count();
     if present == 0 && std::env::var_os("R65_REQUIRE_HARTE").is_none() {
-        eprintln!(
-            "SKIPPED: no files in {}, run python3 -I tools/harte.py (R65_REQUIRE_HARTE=1 makes this fail)",
+        common::skipped(&format!(
+            "no files in {}, run python3 -I tools/harte.py (R65_REQUIRE_HARTE=1 makes this fail)",
             dir.display()
-        );
+        ));
         return None;
     }
     Some(

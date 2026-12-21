@@ -19,7 +19,10 @@
 //! -sounddev wav`).
 //!
 //! Needs the C64 ROMs (VICE installed, or R65_C64_ROMS). Without them the tests say so and
-//! pass, unless R65_REQUIRE_ROMS=1.
+//! pass, unless R65_REQUIRE_ROMS=1; a folder named in R65_C64_ROMS that does not hold them
+//! fails (`tests/common`).
+
+mod common;
 
 use r65::c64::{Roms, C64, PIC_H, PIC_W};
 
@@ -49,18 +52,9 @@ const IRQ_ENTRIES: [u64; 56] = [
 const CYCLES_PER_SECOND: u64 = 985_248;
 
 fn machine() -> Option<C64> {
-    match Roms::find() {
-        Ok(roms) => {
-            let mut m = C64::new(roms);
-            m.cpu.real_chip = true;
-            Some(m)
-        }
-        Err(e) if std::env::var_os("R65_REQUIRE_ROMS").is_none() => {
-            eprintln!("SKIPPED: {e} (R65_REQUIRE_ROMS=1 makes this fail)");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
+    let mut m = C64::new(common::roms()?);
+    m.cpu.real_chip = true;
+    Some(m)
 }
 
 /// The clocks at which instructions started at `pc`.
@@ -85,6 +79,15 @@ fn power_on_to_program_start_is_vice_cycle_for_cycle() {
     assert_eq!(first(0x080d), Some(2_970_597), "the program's first instruction");
     assert_eq!(m.hits.iter().find(|h| h.pc == 0x080d).map(|h| (h.line, h.cycle)), Some((40, 21)));
     assert_eq!(m.bus.ram[0x0854..0x0858], [0xe3, 0x24, 0x28, 0x1b], "timer A, raster line and $D011 as the program read them");
+}
+
+/// After putting the program in, VICE waits for READY. above the cursor before it types
+/// RUN: a PRG that overwrites the prompt's R (at $04C8) gets none.
+#[test]
+fn run_waits_for_ready_after_the_injection() {
+    let Some(mut m) = machine() else { return };
+    let e = m.autostart_like_vice(&[0xc8, 0x04, 0x01]).unwrap_err();
+    assert!(e.contains("no READY."), "{e}");
 }
 
 /// VICE's start delay set to 3..16 s (`-autostart-delay`): how long after it the KERNAL
@@ -144,7 +147,7 @@ fn picture_hash(m: &mut C64) -> u64 {
 /// time or not. VICE's clock at the interrupt entry and after each of the two steps, and
 /// the picture at two moments (compared with VICE's screenshots pixel for pixel when the
 /// hashes were taken: tools/vice-compare.sh; the three characters after a late badline
-/// show as $FF in the colour of the CPU's next opcode).
+/// show as $FF in the colour of the RAM byte at the CPU's next opcode).
 #[test]
 fn badlines_begun_and_taken_back_in_mid_line_are_vices() {
     let cases: [(&str, &[u8], &str, [u64; 2]); 2] = [
@@ -181,7 +184,9 @@ const D011_RMW_PICTURES: [u64; 2] = [822998507137194421, 4552827349608834833];
 /// VIC registers written in the middle of lines, at cycles all over the line, drawn as
 /// VICE draws them: 1700 writes per frame from tools/vic-stress.py (seed and variant in
 /// the file name: `vic-stress.py 5 b`, `3 c` with `d017+sy+d015`, `13 c`) and the bank
-/// switches of tests/data/vice/bank.asm, sprite 0 switched on late (late0.asm). The pictures at two moments each were VICE's
+/// switches of tests/data/vice/bank.asm, sprite 0 switched on late (late0.asm), a badline
+/// begun by a write in BASIC ROM's last bytes (latecol.asm: the three $FF characters take
+/// the colour of the RAM under the ROM at the next opcode). The pictures at two moments each were VICE's
 /// screenshots pixel for pixel when the hashes were taken (tools/vice-compare.sh): the
 /// draw pipeline per cycle, sprite fetches with the bank and $D018 of their own cycle,
 /// sprite DMA switched on in the chip's cycle 56 (the CPU stops longer, the first byte is
@@ -189,12 +194,13 @@ const D011_RMW_PICTURES: [u64; 2] = [822998507137194421, 4552827349608834833];
 /// chip's bank 3 between banks 1 and 2.
 #[test]
 fn registers_written_mid_line_are_drawn_as_vice_draws_them() {
-    let cases: [(&str, &[u8], [u64; 2], [u64; 2]); 5] = [
+    let cases: [(&str, &[u8], [u64; 2], [u64; 2]); 6] = [
         ("stress_s5b", include_bytes!("data/vice/stress_s5b.prg"), [5_123_457, 8_000_001], [14550473847229956119, 10289976548437453596]),
         ("stress_d3c", include_bytes!("data/vice/stress_d3c.prg"), [5_123_457, 8_000_001], [6938157995607085511, 18154994768510314972]),
         ("stress_w13c", include_bytes!("data/vice/stress_w13c.prg"), [4_444_444, 7_777_777], [1911504244379063738, 17523090951764158395]),
         ("bank", include_bytes!("data/vice/bank.prg"), [4_000_000, 5_555_555], [15275913960061065064, 15275913960061065064]),
         ("late0", include_bytes!("data/vice/late0.prg"), [4_100_000, 6_000_000], [12647578077879736639, 12647578077879736639]),
+        ("latecol", include_bytes!("data/vice/latecol.prg"), [5_000_000, 6_222_222], [897734895285680881, 897734895285680881]),
     ];
     let mut got = Vec::new();
     for (name, prg, moments, pictures) in cases {
@@ -372,6 +378,11 @@ fn sid_sound_is_vices_wav_sample_for_sample_on_both_chips() {
         let (first, n) = (field("first "), field("samples "));
         assert_eq!(first, r65::sid::VICE_WAV_FIRST, "where VICE's wav begins (c64run --wav starts there)");
         assert!(ours.len() >= first + n, "{model:?}: {} samples, VICE's end at {}", ours.len(), first + n);
+        // every block, the last (short) one included
+        let blocks: Vec<usize> =
+            vice.lines().filter(|l| l.starts_with("block ")).map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap()).collect();
+        assert_eq!(blocks, (0..n).step_by(4410).collect::<Vec<_>>(), "{model:?}: the recording's blocks");
+        assert_eq!(blocks.len(), 21);
         for l in vice.lines().filter(|l| l.starts_with("block ")) {
             let mut w = l.split_whitespace().skip(1);
             let b: usize = w.next().unwrap().parse().unwrap();
@@ -583,8 +594,21 @@ fn tod_clocks_count_latch_and_alarm_as_vices() {
     assert_eq!(recs, TOD_RECORDS);
     let seen: Vec<u64> = m.hits.iter().map(|h| h.clock).collect();
     assert_eq!(seen.len(), 30);
-    assert_eq!(seen[0], 3_054_386); // VICE: 3,054,376
-    assert_eq!(seen[29], 5_911_813); // VICE: the same
+    // VICE -seed 1 (tools/vice-trace.sh ... 7000000 089c), and r65: the same but for the
+    // seven tenths where the two CIAs tick in one cycle
+    const VICE: [u64; 30] = [
+        3054376, 3152923, 3251447, 3349984, 3448508, 3547045, 3645569, 3744106, 3842640, 3941176, 4039700, 4138237,
+        4236771, 4335308, 4433832, 4532368, 4630892, 4729429, 4827963, 4926500, 5025024, 5123560, 5222084, 5320631,
+        5419155, 5517692, 5616216, 5714752, 5813276, 5911813,
+    ];
+    const R65: [u64; 30] = [
+        3054386, 3152923, 3251447, 3349984, 3448508, 3547045, 3645569, 3744116, 3842640, 3941176, 4039700, 4138247,
+        4236771, 4335308, 4433832, 4532368, 4630892, 4729439, 4827963, 4926500, 5025024, 5123560, 5222084, 5320621,
+        5419145, 5517682, 5616216, 5714752, 5813276, 5911813,
+    ];
+    assert_eq!(seen, R65);
+    assert_eq!(VICE.iter().zip(&R65).filter(|(v, r)| v == r).count(), 23);
+    assert!(VICE.iter().zip(&R65).all(|(&v, &r)| v.abs_diff(r) <= 10));
 }
 
 /// The RAM at power-on as VICE 3.10 makes it (`ram_init`): `00 00 FF FF FF FF 00 00`,
@@ -600,6 +624,36 @@ fn ram_powers_up_as_vices_for_the_same_seed() {
         assert_eq!(fnv(&m.bus.ram[..]), vice, "seed {seed}");
     }
     assert_eq!(C64::new(roms()).bus.ram, C64::with_seed(roms(), 1).bus.ram);
+}
+
+/// Where `-seed` stands on VICE's command line matters: right after `-default` (or before
+/// it) VICE powers up with another RAM than with any option in between, although the seed is
+/// the same. r65's `--seed 1` is `x64sc -default -warp -seed 1` (or `-sound -seed 1`; any
+/// option between), so recipes put one there. Both RAMs recorded at VICE's first instruction.
+#[test]
+fn ram_at_power_on_is_vices_with_an_option_between_default_and_seed() {
+    let ram = |text: &str| -> Vec<u8> {
+        // the fill pattern, then the bytes the file lists
+        let mut ram = vec![0u8; 0x10000];
+        for (a, b) in ram.iter_mut().enumerate() {
+            let v = if ((a + 2) / 4) & 1 != 0 { 0xff } else { 0 };
+            *b = if (a / 16384) & 1 != 0 { v ^ 0xff } else { v };
+        }
+        for l in text.lines().filter(|l| !l.starts_with('#')) {
+            let (a, v) = l.split_once(' ').unwrap();
+            ram[usize::from_str_radix(a, 16).unwrap()] = u8::from_str_radix(v, 16).unwrap();
+        }
+        ram
+    };
+    let roms = Roms::new(&[0; 8192], &[0; 8192], &[0; 4096]).unwrap();
+    let ours = C64::with_seed(roms, 1).bus.ram.to_vec();
+    let good = ram(include_str!("data/vice/poweron_seed1.txt"));
+    let after_default = ram(include_str!("data/vice/poweron_seed1_after_default.txt"));
+    if let Some(a) = (0..0x10000).find(|&a| ours[a] != good[a]) {
+        panic!("${a:04x}: r65 {:02x}, x64sc -default -warp -seed 1 {:02x}", ours[a], good[a]);
+    }
+    let differ = (0..0x10000).filter(|&a| ours[a] != after_default[a]).count();
+    assert!(differ > 900, "x64sc -default -seed 1 differs in {differ} bytes only");
 }
 
 /// Port bits 6 and 7 hold their level as a charge once they are inputs, and VICE lets it
@@ -621,11 +675,7 @@ const PORT_PRG: [u8; 100] = [
 
 #[test]
 fn floating_port_bits_leak_as_vices_for_the_same_seed() {
-    let roms = match Roms::find() {
-        Ok(r) => r,
-        Err(e) if std::env::var_os("R65_REQUIRE_ROMS").is_none() => return eprintln!("SKIPPED: {e}"),
-        Err(e) => panic!("{e}"),
-    };
+    let Some(roms) = common::roms() else { return };
     let mut m = C64::with_seed(roms, 3);
     m.cpu.real_chip = true;
     m.autostart_like_vice(&PORT_PRG).unwrap();
@@ -647,7 +697,7 @@ fn a_jammed_cpu_leaves_the_vic_running() {
     prg.truncate(prg.len() - 3); // no endless loop: the JAM ends the program
     prg.extend([0x78, 0xad, 0x12, 0xd0, 0xc9, 100, 0xd0, 0xf9, 0xa9, 2, 0x8d, 0x20, 0xd0, 0x02]);
     m.autostart_like_vice(&prg).unwrap();
-    while !m.cpu.jammed {
+    while !m.cpu.jammed && m.bus.clock < 4_000_000 {
         m.step();
     }
     assert_eq!((m.bus.clock, m.bus.line), (2_974_372, 100));
@@ -657,4 +707,101 @@ fn a_jammed_cpu_leaves_the_vic_running() {
     let border = |y: usize| pic[y * PIC_W..(y + 1) * PIC_W].iter().all(|&c| c & 15 == 2);
     assert!(border(0) && border(PIC_H - 1), "the border is red from top to bottom");
     assert_eq!(picture_hash(&mut m), 0x7268_6639_9250_2095);
+}
+
+/// tests/data/vice/collide.asm: two one-pixel sprites collide with each other and the
+/// foreground in the draw of one cycle; $D01F (collide_sb) or $D01E (collide_ss) is read on
+/// that line one cycle later each frame, then the other register, then the first again
+/// (A at the three stores: VICE's monitor, recorded). VICE sets the bits as it draws the
+/// pixels and clears a register after the next cycle's draw.
+#[test]
+fn collisions_show_as_the_pixels_are_drawn_as_in_vice() {
+    let cases: [(&str, &[u8], &str); 2] = [
+        ("$D01F", include_bytes!("data/vice/collide_sb.prg"), include_str!("data/vice/collide_sb_trace.txt")),
+        ("$D01E", include_bytes!("data/vice/collide_ss.prg"), include_str!("data/vice/collide_ss_trace.txt")),
+    ];
+    for (name, prg, vice) in cases {
+        let Some(mut m) = machine() else { return };
+        // pc, clock, raster line, cycle, A
+        type Row = (u16, u64, u16, u8, u8);
+        let vice: Vec<Row> = vice
+            .lines()
+            .map(|l| l.split(' ').collect::<Vec<_>>())
+            .map(|f| {
+                let hex = |s: &str| u16::from_str_radix(s, 16).unwrap();
+                (hex(f[0]), f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap(), hex(f[4]) as u8)
+            })
+            .collect();
+        m.watch = vec![0x0a45, 0x0a8c, 0x0ad3];
+        m.autostart_like_vice(prg).unwrap();
+        m.run_until(8_000_000);
+        let ours: Vec<Row> = m.hits.iter().map(|h| (h.pc, h.clock, h.line, h.cycle, h.a)).collect();
+        if let Some(n) = (0..vice.len().min(ours.len())).find(|&n| vice[n] != ours[n]) {
+            panic!("{name}: hit {n} is {:?}, VICE {:?} (pc, clock, line, cycle, A)", ours[n], vice[n]);
+        }
+        assert_eq!(ours.len(), vice.len(), "{name}");
+        // the sweep has to cover a read that sees the collision before the line ends, and
+        // one in the cycle before its draw, which loses it
+        let frames: Vec<&[Row]> = ours.chunks(3).collect();
+        let lines: Vec<_> = m.hits.chunks(3).map(|f| f[0].line).collect();
+        assert!(frames.iter().zip(&lines).any(|(f, &l)| l == 137 && f[0].4 != 0), "{name}: no read sees it mid-line");
+        assert!(frames.iter().any(|f| f.len() == 3 && f[0].4 == 0 && f[2].4 == 0), "{name}: no read loses it");
+    }
+}
+
+/// tests/data/vice/rasteredge.asm: the compare is an edge (VICE's `raster_irq_triggered`).
+/// A compare that matched up to a write of the next line's number in the line's last
+/// cycle gives no interrupt on that next line (part 1, swept over the cycles); one that
+/// stops matching for a cycle and matches again gives a second one (part 2). Every
+/// entry to both handlers at VICE's clock (x64sc `trace exec`).
+#[test]
+fn raster_compare_is_an_edge_as_in_vice() {
+    let Some(mut m) = machine() else { return };
+    let vice: Vec<(u16, u64)> = include_str!("data/vice/rasteredge_trace.txt")
+        .lines()
+        .map(|l| l.split_once(' ').unwrap())
+        .map(|(pc, clock)| (u16::from_str_radix(pc, 16).unwrap(), clock.parse().unwrap()))
+        .collect();
+    m.watch = vec![0x0ad2, 0x0ada];
+    m.autostart_like_vice(include_bytes!("data/vice/rasteredge.prg")).unwrap();
+    m.run_until(4_500_000);
+    let ours: Vec<(u16, u64)> = m.hits.iter().map(|h| (h.pc, h.clock)).collect();
+    assert_eq!(ours, vice);
+    // part 1 missed one frame (the write in the last cycle), part 2 none
+    let count = |pc| vice.iter().filter(|h| h.0 == pc).count();
+    assert_eq!((count(0x0ad2), count(0x0ada)), (76, 77));
+}
+
+/// tests/data/vice/rastercmp.asm: $D012 is written with the line the beam is on, one
+/// cycle later each frame across 64 cycles, interrupts on; then a pending compare is
+/// acknowledged at a sweeping cycle. rastercmp311.asm does the first part on line 311.
+/// VICE compares once per cycle from the cycle after the write: a write in a line's last
+/// cycle meets the next line and triggers nothing, except on line 311, whose next cycle
+/// (line 0's first) still reads 311. Every entry to the write, the IRQ handler and the
+/// acknowledge's handler at VICE's clock (x64sc, recorded with `trace exec`).
+#[test]
+fn raster_compare_written_for_the_current_line_triggers_as_in_vice() {
+    let cases: [(&str, &[u8], &str); 2] = [
+        ("lines 68 and 73", include_bytes!("data/vice/rastercmp.prg"), include_str!("data/vice/rastercmp_trace.txt")),
+        ("line 311", include_bytes!("data/vice/rastercmp311.prg"), include_str!("data/vice/rastercmp311_trace.txt")),
+    ];
+    for (name, prg, vice) in cases {
+        let Some(mut m) = machine() else { return };
+        let vice: Vec<(u16, u64)> = vice
+            .lines()
+            .map(|l| l.split_once(' ').unwrap())
+            .map(|(pc, clock)| (u16::from_str_radix(pc, 16).unwrap(), clock.parse().unwrap()))
+            .collect();
+        m.watch = vec![0x0a54, 0x0a8d, 0x0b6a];
+        m.autostart_like_vice(prg).unwrap();
+        m.run_until(6_000_000);
+        let ours: Vec<(u16, u64)> = m.hits.iter().map(|h| (h.pc, h.clock)).collect();
+        if let Some(n) = (0..vice.len().min(ours.len())).find(|&n| vice[n] != ours[n]) {
+            panic!("{name}: hit {n} is ${:04x} at {}, VICE ${:04x} at {}", ours[n].0, ours[n].1, vice[n].0, vice[n].1);
+        }
+        assert_eq!(ours.len(), vice.len(), "{name}");
+        // the sweep has to cover the cycle in question
+        let writes_in_last_cycle = m.hits.iter().filter(|h| h.pc == 0x0a54 && h.cycle == 59).count();
+        assert!(writes_in_last_cycle >= 1, "{name}: no write in the line's last cycle");
+    }
 }

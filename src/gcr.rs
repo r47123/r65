@@ -26,12 +26,11 @@ const SECTOR_GCR: usize = 335;
 pub const HALF_TRACKS: usize = 84;
 
 const TO_GCR: [u8; 16] = [0x0a, 0x0b, 0x12, 0x13, 0x0e, 0x0f, 0x16, 0x17, 0x09, 0x19, 0x1a, 0x1b, 0x0d, 0x1d, 0x1e, 0x15];
-const FROM_GCR: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 8, 0, 1, 0xff, 12, 4, 5, 0xff, 0xff, 2, 3, 0xff, 15, 6, 7, 0xff,
-    9, 10, 11, 0xff, 13, 14, 0xff,
-];
+/// VICE's `From_GCR_conv_data`: codes that are not GCR read as 0.
+const FROM_GCR: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 1, 0, 12, 4, 5, 0, 0, 2, 3, 0, 15, 6, 7, 0, 9, 10, 11, 0, 13, 14, 0];
 
 // VICE's fdc_err_t codes, as stored in a .d64's error bytes
+pub const ERR_OK: u8 = 1;
 const ERR_HEADER: u8 = 2;
 const ERR_SYNC: u8 = 3;
 const ERR_NOBLOCK: u8 = 4;
@@ -48,13 +47,26 @@ pub fn sectors(track: usize) -> usize {
     SECTORS[zone(track)]
 }
 
+/// The tracks of a .d64 of `len` bytes and whether it has error bytes: 35 to 42 tracks,
+/// each with or without them, as VICE's image probe walks them.
+pub fn geometry(len: usize) -> Option<(usize, bool)> {
+    (35..=42).find_map(|t| {
+        let n = (1..=t).map(sectors).sum::<usize>();
+        match len {
+            l if l == n * 256 => Some((t, false)),
+            l if l == n * 257 => Some((t, true)),
+            _ => None,
+        }
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct GcrDisk {
     /// Index = half-track - 2.
     pub tracks: Vec<Vec<u8>>,
     /// The .d64 bytes (sector data, then the error bytes if the image had them).
     pub image: Vec<u8>,
-    /// 35, 40 or 42.
+    /// 35 to 42.
     pub ntracks: usize,
     has_errors: bool,
     /// Half-tracks written to since the last writeback.
@@ -110,15 +122,8 @@ fn sector_to_gcr(data: &[u8], out: &mut [u8], track: u8, sector: u8, id: (u8, u8
 
 impl GcrDisk {
     pub fn from_d64(image: &[u8]) -> Result<GcrDisk, String> {
-        let (ntracks, has_errors) = match image.len() {
-            174_848 => (35, false),
-            175_531 => (35, true),
-            196_608 => (40, false),
-            197_376 => (40, true),
-            205_312 => (42, false),
-            206_114 => (42, true),
-            n => return Err(format!("not a .d64 image ({} bytes)", n)),
-        };
+        let (ntracks, has_errors) =
+            geometry(image.len()).ok_or_else(|| format!("not a .d64 image ({} bytes)", image.len()))?;
         let mut d = GcrDisk {
             tracks: vec![Vec::new(); HALF_TRACKS],
             image: image.to_vec(),
@@ -172,27 +177,34 @@ impl GcrDisk {
         self.dirty[half_track - 2] = true;
     }
 
-    /// Decode the sectors of a written half-track back into the image (only full tracks of
-    /// the image; a sector that does not decode is left as it was).
+    /// Decode a written half-track back into the image, as VICE's
+    /// `fsimage_dxx_write_half_track`: the half-track goes to track `half_track / 2`, every
+    /// sector is written with what `decode_sector` gives (zeros where it found no header or
+    /// no data), and its status goes into the error bytes, which are added to the image
+    /// when a sector fails and it had none. Tracks beyond the image are not kept (VICE asks
+    /// whether to extend it; r65 never does).
     pub fn writeback(&mut self, half_track: usize) {
         if !self.dirty[half_track - 2] {
             return;
         }
         self.dirty[half_track - 2] = false;
-        if half_track & 1 == 1 || half_track / 2 > self.ntracks {
+        let track = half_track / 2;
+        if track > self.ntracks {
             return;
         }
-        let track = half_track / 2;
         let raw = &self.tracks[half_track - 2];
-        let mut found = vec![];
-        for sector in 0..sectors(track) {
-            if let Some(data) = read_sector(raw, track as u8, sector as u8) {
-                found.push((sector, data));
-            }
+        let decoded: Vec<_> = (0..sectors(track)).map(|s| decode_sector(raw, s as u8)).collect();
+        let blocks = (1..=self.ntracks).map(sectors).sum::<usize>();
+        if !self.has_errors && decoded.iter().any(|&(_, e)| e != ERR_OK) {
+            self.image.resize(blocks * 257, ERR_OK);
+            self.has_errors = true;
         }
-        for (sector, data) in found {
+        for (sector, (data, err)) in decoded.into_iter().enumerate() {
             let off = offset_of(track, sector);
             self.image[off..off + 256].copy_from_slice(&data);
+            if self.has_errors {
+                self.image[blocks * 256 + off / 256] = err;
+            }
         }
     }
 
@@ -268,14 +280,21 @@ fn next_free(img: &[u8], from: Option<(usize, usize)>) -> Option<(usize, usize)>
 }
 
 /// Write `data` (load address first) as a PRG file named `name` (PETSCII) into the
-/// first free entry of a .d64's first directory block (8 files at most).
+/// first free entry of a .d64's first directory block (8 files at most), its blocks on
+/// tracks 1 to 35. A file that does not fit leaves the image as it was.
 pub fn add_prg(img: &mut [u8], name: &[u8], data: &[u8]) -> Result<(), String> {
+    geometry(img.len()).ok_or_else(|| format!("not a .d64 image ({} bytes)", img.len()))?;
     let dir = offset_of(18, 1);
     let slot = (0..8).find(|&i| img[dir + 32 * i + 2] == 0).ok_or("directory block full")?;
+    let bam = offset_of(18, 0);
+    let saved = img[bam..bam + 256].to_vec();
     let mut blocks = vec![];
     let mut at = None;
     for _ in 0..data.len().div_ceil(254).max(1) {
-        let b = next_free(img, at).ok_or("disk full")?;
+        let Some(b) = next_free(img, at) else {
+            img[bam..bam + 256].copy_from_slice(&saved);
+            return Err("disk full".into());
+        };
         allocate(img, b.0, b.1);
         blocks.push(b);
         at = Some(b);
@@ -313,14 +332,22 @@ pub struct DirEntry {
     pub blocks: u16,
 }
 
-/// The files in a .d64's directory (entries with the "closed" bit), in order.
+/// Whether `track`/`sector` is a block of an image of `ntracks` tracks.
+fn in_image(ntracks: usize, track: usize, sector: usize) -> bool {
+    (1..=ntracks).contains(&track) && sector < sectors(track)
+}
+
+/// The files in a .d64's directory (entries with the "closed" bit), in order. The
+/// directory chain ends at a link out of the image or back to a block already read; an
+/// image of no .d64 size has none.
 pub fn directory(img: &[u8]) -> Vec<DirEntry> {
     let mut out = vec![];
+    let Some((ntracks, _)) = geometry(img.len()) else {
+        return out;
+    };
+    let mut seen = std::collections::HashSet::new();
     let (mut t, mut s) = (18usize, 1usize);
-    for _ in 0..19 {
-        if t == 0 || t > 35 || s >= sectors(t) {
-            break;
-        }
+    while in_image(ntracks, t, s) && seen.insert((t, s)) {
         let dir = offset_of(t, s);
         for i in 0..8 {
             let e = dir + 32 * i;
@@ -347,11 +374,14 @@ pub fn read_file(img: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     read_chain(img, e.track as usize, e.sector as usize)
 }
 
-/// The bytes of a block chain starting at `track`/`sector`.
+/// The bytes of a block chain starting at `track`/`sector` (None for a link out of the
+/// image, a chain that comes back to a block, or an image of no .d64 size).
 pub fn read_chain(img: &[u8], mut track: usize, mut sector: usize) -> Option<Vec<u8>> {
+    let (ntracks, _) = geometry(img.len())?;
     let mut out = vec![];
-    for _ in 0..800 {
-        if track == 0 || track > 35 || sector >= sectors(track) {
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !in_image(ntracks, track, sector) || !seen.insert((track, sector)) {
             return None;
         }
         let off = offset_of(track, sector);
@@ -363,7 +393,6 @@ pub fn read_chain(img: &[u8], mut track: usize, mut sector: usize) -> Option<Vec
         out.extend_from_slice(&img[off + 2..off + 256]);
         (track, sector) = (img[off] as usize, img[off + 1] as usize);
     }
-    None
 }
 
 /// Bit `i` of a track (wrapping around).
@@ -372,74 +401,90 @@ fn bit(raw: &[u8], i: usize) -> u8 {
     (raw[i >> 3] >> (7 - (i & 7))) & 1
 }
 
-/// The position just after the next sync (10 or more 1-bits) at or after bit `from`,
-/// searching at most one revolution.
-fn after_sync(raw: &[u8], from: usize) -> Option<usize> {
+/// VICE's `gcr_find_sync`: the position of the first 0-bit after ten or more 1-bits,
+/// looking at most `limit` bits from `from` (wrapping around the track).
+fn find_sync(raw: &[u8], from: usize, limit: usize) -> Option<usize> {
     let n = raw.len() * 8;
+    if n == 0 {
+        return None;
+    }
     let mut ones = 0;
-    let mut i = from;
-    while i < from + 2 * n {
+    for k in 0..limit {
+        let i = (from + k) % n;
         if bit(raw, i) == 1 {
             ones += 1;
+        } else if ones >= 10 {
+            return Some(i);
         } else {
-            if ones >= 10 {
-                return Some(i);
-            }
             ones = 0;
         }
-        i += 1;
     }
     None
 }
 
-fn gcr_bytes(raw: &[u8], at: usize, count: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(count);
+/// `count` bytes from the GCR bits at `at` (wrapping); codes that are not GCR read as 0.
+fn gcr_bytes(raw: &[u8], at: usize, count: usize) -> Vec<u8> {
     let mut pos = at;
-    for _ in 0..count {
-        let mut hi = 0u8;
-        let mut lo = 0u8;
+    let mut nybble = || {
+        let mut c = 0;
         for _ in 0..5 {
-            hi = hi << 1 | bit(raw, pos);
+            c = c << 1 | bit(raw, pos);
             pos += 1;
         }
-        for _ in 0..5 {
-            lo = lo << 1 | bit(raw, pos);
-            pos += 1;
-        }
-        let (h, l) = (FROM_GCR[hi as usize], FROM_GCR[lo as usize]);
-        if h == 0xff || l == 0xff {
-            return None;
-        }
-        out.push(h << 4 | l);
-    }
-    Some(out)
+        FROM_GCR[c as usize]
+    };
+    (0..count).map(|_| nybble() << 4 | nybble()).collect()
 }
 
-/// Find a sector's header, then its data block, and return the data if the block's mark
-/// and checksum are good.
-pub fn read_sector(raw: &[u8], track: u8, sector: u8) -> Option<[u8; 256]> {
+/// VICE's `gcr_find_sector_header`: the first sync, going round the track once, followed
+/// by a header ($08) for `sector`. Its position and the track the header names, or
+/// the FDC status (3 without any sync, 2 without that header).
+fn find_header(raw: &[u8], sector: u8) -> Result<(usize, u8), u8> {
     let n = raw.len() * 8;
-    let mut pos = 0;
-    while pos < n {
-        let s = after_sync(raw, pos)?;
-        if s >= pos + n + 80 {
-            return None;
+    let first = find_sync(raw, 0, n).ok_or(ERR_SYNC)?;
+    let mut p = first;
+    loop {
+        let h = gcr_bytes(raw, p, 4);
+        if h[0] == 0x08 && h[2] == sector {
+            return Ok((p, h[3]));
         }
-        if gcr_bytes(raw, s, 8).is_some_and(|h| h[0] == 0x08 && h[2] == sector && h[3] == track) {
-            let d = after_sync(raw, s + 80)?;
-            let b = gcr_bytes(raw, d, 258)?;
-            if b[0] != 0x07 {
-                return None;
-            }
-            let chk = b[1..257].iter().fold(0u8, |a, &x| a ^ x);
-            if chk != b[257] {
-                return None;
-            }
-            return b[1..257].try_into().ok();
-        }
-        pos = s + 1;
+        p = find_sync(raw, p, n).filter(|&q| q != first).ok_or(ERR_HEADER)?;
     }
-    None
+}
+
+/// A sector of a GCR track as VICE's `gcr_read_sector` reads it: the header is found by
+/// its sector number alone (track, checksum and ID are not checked), the data block at
+/// the next sync within 500 bytes. Returns the data and VICE's FDC status: `ERR_OK`, 2
+/// (no header), 3 (no sync; the data are zeros for these two), 4 (no data block mark) or
+/// 5 (checksum).
+pub fn decode_sector(raw: &[u8], sector: u8) -> ([u8; 256], u8) {
+    let mut data = [0u8; 256];
+    let header = match find_header(raw, sector) {
+        Ok((p, _)) => p,
+        Err(e) => return (data, e),
+    };
+    let Some(d) = find_sync(raw, header, 500 * 8) else {
+        return (data, ERR_SYNC);
+    };
+    let b = gcr_bytes(raw, d, 260);
+    data.copy_from_slice(&b[1..257]);
+    let chk = data.iter().fold(b[257], |a, &x| a ^ x);
+    let err = if b[0] != 0x07 {
+        ERR_NOBLOCK
+    } else if chk != 0 {
+        ERR_DCHECK
+    } else {
+        ERR_OK
+    };
+    (data, err)
+}
+
+/// A sector's data if `decode_sector` reads it without an error and its header names
+/// `track`.
+pub fn read_sector(raw: &[u8], track: u8, sector: u8) -> Option<[u8; 256]> {
+    let (_, t) = find_header(raw, sector).ok()?;
+    let (data, err) = decode_sector(raw, sector);
+    (err == ERR_OK && t == track).then_some(data)
 }
 
 #[cfg(test)]
@@ -490,8 +535,8 @@ mod tests {
     fn header_checksum_includes_the_disk_id() {
         let d = GcrDisk::from_d64(&blank_d64()).unwrap();
         let raw = &d.tracks[17 * 2];
-        let s = after_sync(raw, 0).unwrap();
-        let h = gcr_bytes(raw, s, 8).unwrap();
+        let s = find_sync(raw, 0, raw.len() * 8).unwrap();
+        let h = gcr_bytes(raw, s, 8);
         assert_eq!(h[0], 0x08);
         assert_eq!(h[1], h[2] ^ h[3] ^ b'A' ^ b'B');
         assert_eq!((h[4], h[5]), (b'B', b'A'), "id2 comes first");
@@ -512,5 +557,103 @@ mod tests {
         assert_eq!(free, 664 - 5);
         assert_eq!(&img[offset_of(18, 1) + 3..offset_of(18, 1) + 5], &[17, 0]);
         assert_eq!(&img[offset_of(17, 0)..offset_of(17, 0) + 2], &[17, 10], "the next block 10 sectors on");
+    }
+
+    #[test]
+    fn every_geometry_vice_knows_is_a_d64() {
+        for t in 35..=42 {
+            let n: usize = (1..=t).map(sectors).sum();
+            assert_eq!(geometry(n * 256), Some((t, false)));
+            assert_eq!(geometry(n * 257), Some((t, true)));
+        }
+        assert_eq!(geometry(179_200), Some((36, false)));
+        assert_eq!(geometry(0), None);
+        assert!(GcrDisk::from_d64(&vec![0; 179_200]).is_ok());
+    }
+
+    fn with_errors(img: &[u8], at: (usize, usize), code: u8) -> Vec<u8> {
+        let mut v = img.to_vec();
+        v.resize(683 * 257, ERR_OK);
+        v[683 * 256 + offset_of(at.0, at.1) / 256] = code;
+        v
+    }
+
+    #[test]
+    fn a_sector_written_good_again_loses_its_error() {
+        let clean = blank_d64();
+        let mut d = GcrDisk::from_d64(&with_errors(&clean, (17, 0), ERR_DCHECK)).unwrap();
+        let good = GcrDisk::from_d64(&clean).unwrap();
+        assert_eq!(decode_sector(&d.tracks[32], 0).1, ERR_DCHECK);
+        d.tracks[32] = good.tracks[32].clone();
+        d.mark_dirty(34);
+        d.writeback(34);
+        assert_eq!(d.image[683 * 256 + offset_of(17, 0) / 256], ERR_OK);
+        assert_eq!(d.image[..683 * 256], clean[..]);
+    }
+
+    #[test]
+    fn an_erased_track_writes_zeros_and_errors() {
+        let clean = blank_d64();
+        let mut d = GcrDisk::from_d64(&clean).unwrap();
+        d.tracks[2].fill(0x55);
+        d.mark_dirty(4);
+        d.writeback(4);
+        assert_eq!(d.image.len(), 683 * 257, "the error bytes are added");
+        let (a, b) = (offset_of(2, 0), offset_of(3, 0));
+        assert!(d.image[a..b].iter().all(|&x| x == 0));
+        assert!(d.image[683 * 256 + a / 256..683 * 256 + b / 256].iter().all(|&e| e == ERR_SYNC));
+        assert_eq!(d.image[683 * 256], ERR_OK, "track 1 untouched");
+        assert_eq!(d.image[..a], clean[..a]);
+    }
+
+    #[test]
+    fn a_half_track_and_a_header_naming_another_track_go_where_vice_puts_them() {
+        let mut other = blank_d64();
+        other[offset_of(1, 0)] = 42;
+        other[offset_of(2, 0)] = 43;
+        let o = GcrDisk::from_d64(&other).unwrap();
+        let mut d = GcrDisk::from_d64(&blank_d64()).unwrap();
+        d.tracks[1] = o.tracks[0].clone(); // half-track 3 = track 1
+        d.mark_dirty(3);
+        d.writeback(3);
+        assert_eq!(d.sector(1, 0)[0], 42);
+        d.tracks[0] = o.tracks[2].clone(); // track 2's sectors on track 1
+        d.mark_dirty(2);
+        d.writeback(2);
+        assert_eq!(d.sector(1, 0)[0], 43);
+    }
+
+    #[test]
+    fn damaged_directories_and_chains_end() {
+        assert!(directory(&[]).is_empty());
+        assert!(read_chain(&[], 1, 0).is_none());
+        let mut img = format_d64(b"T", *b"AB");
+        add_prg(&mut img, b"ONE", &[1, 8, 42]).unwrap();
+        let dir = offset_of(18, 1);
+        img[dir..dir + 2].copy_from_slice(&[18, 1]);
+        assert_eq!(directory(&img).len(), 1);
+        let blk = offset_of(17, 0);
+        img[blk..blk + 2].copy_from_slice(&[17, 0]);
+        assert!(read_file(&img, b"ONE").is_none());
+        // a file on track 40 of a 40-track image
+        let mut img = format_d64(b"T", *b"AB");
+        img.resize(768 * 256, 0);
+        let e = dir + 2;
+        img[e..e + 3].copy_from_slice(&[0x82, 40, 0]);
+        img[e + 3..e + 19].fill(0xa0);
+        img[e + 3] = b'X';
+        let b = offset_of(40, 0);
+        img[b..b + 5].copy_from_slice(&[0, 4, 1, 8, 7]);
+        assert_eq!(read_file(&img, b"X").unwrap(), [1, 8, 7]);
+    }
+
+    #[test]
+    fn a_file_too_big_leaves_the_disk_as_it_was() {
+        let mut img = format_d64(b"T", *b"AB");
+        let before = img.clone();
+        assert!(add_prg(&mut img, b"BIG", &vec![0; 664 * 254 + 1]).is_err());
+        assert_eq!(img, before);
+        add_prg(&mut img, b"SMALL", &[1, 8, 0]).unwrap();
+        assert!(add_prg(&mut [], b"X", &[1, 8]).is_err());
     }
 }

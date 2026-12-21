@@ -1,6 +1,6 @@
 [package]
 name = "r65py"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Python bindings for r65 with py65's MPU interface"
 license = "GPL-2.0-or-later AND BSD-3-Clause"

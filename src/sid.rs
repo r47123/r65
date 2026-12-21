@@ -55,6 +55,8 @@ pub struct Envelope {
     gate: bool,
     state: State,
     next: State,
+    /// The level was above zero at some cycle since `Sid::listen` last looked.
+    was_up: bool,
 }
 
 impl Default for Envelope {
@@ -79,6 +81,7 @@ impl Default for Envelope {
             gate: false,
             state: State::Release,
             next: State::Release,
+            was_up: false,
         }
     }
 }
@@ -184,6 +187,7 @@ impl Envelope {
             let d = if rc <= p { p - rc } else { 0x7fff - rc + p };
             if !quiet || d == 0 {
                 self.step();
+                self.was_up |= self.counter > 0;
                 n -= 1;
                 continue;
             }
@@ -559,7 +563,7 @@ fn pre_writeback(prev: u8, now: u8, is6581: bool) -> bool {
     !(is6581 && ((prev & 3 == 1 && now & 3 == 2) || (prev & 3 == 2 && now & 3 == 1)))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sid {
     pub model: Model,
     /// The last value written to each register ($D400-$D41F; $D419-$D41C are read-only).
@@ -575,11 +579,15 @@ pub struct Sid {
     heard: [bool; 3],
     /// When set, every cycle is clocked and mixed into samples (`start_audio`).
     pub audio: Option<Audio>,
+    /// The seed of the C library's `rand()` the filter noise comes from: VICE's `-seed`
+    /// (`C64::with_seed` sets it; 1 by default).
+    pub noise_seed: u64,
 }
 
 /// The SID's sound as VICE 3.10 renders it (`crate::sidsound`, reSID 1.0 with the new
 /// 8580 filter): each voice's waveform and envelope DACs, the filter and mixer, the
 /// volume, the C64's output filter, resampled to `rate` with reSID's FIR filter.
+#[derive(Clone)]
 pub struct Audio {
     pub rate: u32,
     /// The cycle at which the renderer starts: filter at rest, noise at its first value,
@@ -598,23 +606,30 @@ impl std::fmt::Debug for Audio {
 }
 
 /// VICE makes its sound SID at cycle 63 after power-on: from there its filter noise and
-/// sample grid run. Found by matching VICE's wav sample for sample (Gyruss, `-seed 1`:
+/// sample grid run. Found by matching VICE's wav sample for sample (a game, `-seed 1`:
 /// 225,760 of 225,760 samples identical).
 pub const VICE_SOUND_START: u64 = 63;
 
 /// VICE's wav (`-sound -sounddev wav`, 44.1 kHz) of an autostarted program
 /// (`-autostartprgmode 1 +autostart-delay-random`) begins with this sample of r65's,
-/// 2 samples before the program's start (`C64::autostart_like_vice`). Measured on Gyruss,
+/// 2 samples before the program's start (`C64::autostart_like_vice`). Measured on a game,
 /// other programs and `tests/data/vice/sidsound.prg`, pinned by its sound test.
 pub const VICE_WAV_FIRST: usize = 132_295;
 
 impl Audio {
     /// `noise_skip`: how many `rand()` calls came before the filter noise (`sidsound::noise_table`).
+    /// A `rate` outside 8,000-96,000 is 48,000, as VICE's sound setup makes it.
     pub fn new(model: Model, rate: u32, noise_skip: u64) -> Audio {
+        Audio::with_seed(model, rate, 1, noise_skip)
+    }
+
+    /// `new` with `rand()` seeded with `seed` (`sidsound::noise_table_seeded`).
+    pub fn with_seed(model: Model, rate: u32, seed: u64, noise_skip: u64) -> Audio {
+        let rate = if (8_000..=96_000).contains(&rate) { rate } else { 48_000 };
         Audio {
             rate,
             start: VICE_SOUND_START,
-            filter: crate::sidsound::Filter::new(model, crate::sidsound::noise_table(noise_skip)),
+            filter: crate::sidsound::Filter::new(model, crate::sidsound::noise_table_seeded(seed, noise_skip)),
             ext: Default::default(),
             resampler: crate::sidsound::Resampler::new(model, rate),
             samples: Vec::new(),
@@ -647,8 +662,7 @@ impl Audio {
     /// low nibble says (the register itself is written as usual). The difference to a
     /// normal render is what the volume writes add: digis, fades.
     pub fn fix_volume(&mut self, v: u8) {
-        self.filter.fixed_volume = Some(v & 0x0f);
-        self.filter.write(0x18, 0);
+        self.filter.set_fixed_volume(Some(v));
     }
 
     /// The samples as a 16-bit mono WAV file.
@@ -656,9 +670,16 @@ impl Audio {
         self.wav_from(0)
     }
 
+    /// The most samples a WAV file holds (its sizes are 32-bit): 6.7 hours at 44.1 kHz.
+    pub const WAV_MAX_SAMPLES: usize = (u32::MAX as usize - 36) / 2;
+
     /// The samples from index `first` on as a 16-bit mono WAV file.
+    ///
+    /// # Panics
+    /// With more than `WAV_MAX_SAMPLES` samples.
     pub fn wav_from(&self, first: usize) -> Vec<u8> {
         let samples = &self.samples[first.min(self.samples.len())..];
+        assert!(samples.len() <= Self::WAV_MAX_SAMPLES, "{} samples: more than a WAV file holds", samples.len());
         let data = samples.len() as u32 * 2;
         let mut w = Vec::with_capacity(44 + data as usize);
         w.extend_from_slice(b"RIFF");
@@ -680,9 +701,10 @@ impl Audio {
     }
 }
 
-/// A clone has no sound renderer (`audio` is `None`): `peek` clones on every read.
-impl Clone for Sid {
-    fn clone(&self) -> Sid {
+impl Sid {
+    /// A copy without the sound renderer (`audio` is `None`), cheap enough for `peek`,
+    /// which copies on every read. `clone` copies the renderer too.
+    fn without_audio(&self) -> Sid {
         Sid {
             model: self.model,
             regs: self.regs,
@@ -693,6 +715,7 @@ impl Clone for Sid {
             bus_at: self.bus_at,
             heard: self.heard,
             audio: None,
+            noise_seed: self.noise_seed,
         }
     }
 }
@@ -710,6 +733,7 @@ impl Sid {
             bus_at: 0,
             heard: [false; 3],
             audio: None,
+            noise_seed: 1,
         }
     }
 
@@ -807,18 +831,31 @@ impl Sid {
     /// Whether voice `v` (0-2) is sounding now: its envelope above zero, a waveform
     /// selected and not held by the test bit, a frequency, and the volume up.
     pub fn sounding(&self, v: usize) -> bool {
-        let r = &self.regs[v * 7..v * 7 + 7];
-        let freq = r[0] as u16 | (r[1] as u16) << 8;
-        self.env[v].counter > 0 && r[4] & 0xf0 != 0 && r[4] & 0x08 == 0 && freq != 0 && self.regs[0x18] & 15 != 0
+        self.env[v].counter > 0 && self.voice_set(v)
     }
 
+    /// The registers let voice `v` sound: a waveform without the test bit, a frequency,
+    /// the volume up (they change only at writes).
+    fn voice_set(&self, v: usize) -> bool {
+        let r = &self.regs[v * 7..v * 7 + 7];
+        let freq = r[0] as u16 | (r[1] as u16) << 8;
+        r[4] & 0xf0 != 0 && r[4] & 0x08 == 0 && freq != 0 && self.regs[0x18] & 15 != 0
+    }
+
+    /// Note which voices sounded since the last look: the envelope above zero at any cycle
+    /// in between (a short note can rise and fall between two accesses), the registers
+    /// as they were.
     fn listen(&mut self) {
         for v in 0..3 {
-            self.heard[v] |= self.sounding(v);
+            let e = &mut self.env[v];
+            let up = e.was_up || e.counter > 0;
+            e.was_up = false;
+            self.heard[v] |= up && self.voice_set(v);
         }
     }
 
-    /// Which voices sounded at a sync (each SID access, and when asked) since the last call.
+    /// Which voices sounded since the last call (at any cycle: checked at each SID access
+    /// and when asked).
     pub fn take_heard(&mut self) -> [bool; 3] {
         std::mem::take(&mut self.heard)
     }
@@ -874,7 +911,8 @@ impl Sid {
     }
 
     fn bus_value(&self, t: u64) -> u8 {
-        if t - self.bus_at < self.model.bus_ttl() {
+        // (a look into the past, before the last access, sees that access's value)
+        if t.saturating_sub(self.bus_at) < self.model.bus_ttl() {
             self.bus
         } else {
             0
@@ -883,13 +921,20 @@ impl Sid {
 
     /// What a read in cycle `t` would see, without changing anything.
     pub fn peek(&self, t: u64, reg: u8) -> u8 {
-        let mut s = self.clone();
+        let mut s = self.without_audio();
         s.read(t, reg)
     }
 
-    /// From now on render sound at `rate` samples per second (see `Audio`).
+    /// From now on render sound at `rate` samples per second (see `Audio`; 8,000-96,000,
+    /// else 48,000 as in VICE), the filter noise seeded as VICE's `-seed` seeds it
+    /// (`noise_seed`). Started late, the filter gets $D415-$D418 as they are, its analogue
+    /// state starts at rest.
     pub fn start_audio(&mut self, rate: u32) {
-        self.audio = Some(Audio::new(self.model, rate, 0));
+        let mut a = Audio::with_seed(self.model, rate, self.noise_seed, 0);
+        for r in 0x15..=0x18 {
+            a.filter.write(r, self.regs[r as usize]);
+        }
+        self.audio = Some(a);
     }
 }
 
@@ -1072,5 +1117,72 @@ mod tests {
         assert_eq!(&w[0..4], b"RIFF");
         assert_eq!(&w[8..16], b"WAVEfmt ");
         assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()) as usize, w.len() - 44);
+    }
+
+    /// A voice set up to sound: sawtooth at volume 15 with the given envelope.
+    fn saw(s: &mut Sid, t: u64, ad: u8, sr: u8) {
+        for (reg, v) in [(0x18, 0x0f), (0x00, 0x00), (0x01, 0x10), (0x05, ad), (0x06, sr), (0x04, 0x21)] {
+            s.write(t, reg, v);
+        }
+    }
+
+    #[test]
+    fn a_note_between_two_accesses_is_heard() {
+        // ADSR $00/$00: up and back down to zero within a few hundred cycles
+        let mut s = Sid::new(0);
+        saw(&mut s, 100, 0x00, 0x00);
+        s.take_heard();
+        s.sync(20_000);
+        assert_eq!(s.env[0].counter, 0);
+        assert_eq!(s.take_heard(), [true, false, false]);
+        s.sync(40_000);
+        assert_eq!(s.take_heard(), [false; 3]);
+    }
+
+    #[test]
+    fn audio_started_late_gets_the_volume_and_filter() {
+        for model in [Model::Mos6581, Model::Mos8580] {
+            let mut s = Sid::new(0);
+            s.model = model;
+            saw(&mut s, 100, 0x00, 0xf0);
+            s.sync(20_000);
+            s.start_audio(44_100);
+            s.sync(20_000 + 985_248 / 4);
+            let peak = s.audio.as_ref().unwrap().samples[2000..].iter().map(|v| v.unsigned_abs()).max().unwrap();
+            assert!(peak > 1000, "{model:?}: peak {peak}");
+        }
+    }
+
+    #[test]
+    fn rates_outside_vices_range_are_48k_and_the_fixed_volume_keeps_the_filter() {
+        assert_eq!(Audio::new(Model::Mos8580, 3_000, 0).rate, 48_000);
+        assert_eq!(Audio::new(Model::Mos8580, 0, 0).rate, 48_000);
+        assert_eq!(Audio::new(Model::Mos8580, 96_000, 0).rate, 96_000);
+        // voice 1 through the low-pass at volume 15: --mute d keeps it sounding
+        let peak = |fix: bool| {
+            let mut s = Sid::new(0);
+            s.start_audio(44_100);
+            s.write(50, 0x16, 0xff);
+            s.write(50, 0x17, 0x01);
+            saw(&mut s, 100, 0x00, 0xf0);
+            s.write(100, 0x18, 0x1f);
+            if fix {
+                s.audio.as_mut().unwrap().fix_volume(15);
+            }
+            s.sync(985_248 / 4);
+            s.audio.as_ref().unwrap().samples[2000..].iter().map(|v| v.unsigned_abs()).max().unwrap()
+        };
+        let (free, fixed) = (peak(false), peak(true));
+        assert!(free > 1000 && fixed == free, "{free} {fixed}");
+    }
+
+    #[test]
+    fn the_noise_follows_the_seed_as_macos_rand() {
+        use crate::sidsound::{noise_table, noise_table_seeded};
+        assert_eq!(noise_table_seeded(1, 0), noise_table(0));
+        // srand(2): 33614, 564950498, ...; srand(0) and srand(2^32 + 1) as the C library
+        assert_eq!(noise_table_seeded(2, 0)[..2], [33614, 564_950_498 % (1 << 19)]);
+        assert_eq!(noise_table_seeded(0, 0)[0], 520_932_930 % (1 << 19));
+        assert_eq!(noise_table_seeded((1 << 32) + 1, 0), noise_table(0));
     }
 }

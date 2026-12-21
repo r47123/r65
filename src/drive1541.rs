@@ -16,8 +16,9 @@
 //! on at those moments and whenever the drive's program looks at it. The "byte ready"
 //! signal sets the V flag lazily, when an instruction looks at V (VICE's drive CPU core
 //! does the same). The drive powers on with the C64, after its reset sequence (C64 clock 6).
-//! A whole LOAD (`tests/drive.rs`) is cycle for cycle what VICE does: every drive
-//! instruction falls on the same C64 cycle.
+//! A whole LOAD is cycle for cycle what VICE does: every drive instruction fell on the
+//! same C64 cycle when compared against VICE's monitor; `tests/drive.rs` pins every drive
+//! interrupt of a LOAD and of a SAVE with its registers.
 //!
 //! The CPU is r65's real-chip core: every cycle is a bus access at the right clock, which is
 //! where VICE's drive core makes its accesses that matter (the last cycles of an
@@ -49,20 +50,36 @@ const WOBBLE_AMP: f32 = 200.0;
 /// `BUS_READ_DELAY`: a VIA2 port read runs the read circuit this many 16 MHz cycles ahead.
 const BUS_READ_DELAY: u64 = 14;
 
-/// The drive's DOS ROM (16 KB) from `$R65_DRIVE_ROM`, else the 1541-II's from the VICE
-/// install: VICE 3.10's default drive is a 1541-II (`Drive8Type` 1542), and the ROM decides
+/// The drive's DOS ROM (16 KB) from `$R65_DRIVE_ROM` (a file), else the 1541-II's next to
+/// the C64 ROMs (`$R65_C64_ROMS`) or in a VICE install (`c64::vice_dirs`): VICE 3.10's default drive is a 1541-II (`Drive8Type` 1542), and the ROM decides
 /// the drive's timing.
 pub fn find_rom() -> std::io::Result<Vec<u8>> {
-    if let Ok(p) = std::env::var("R65_DRIVE_ROM") {
-        return std::fs::read(p);
+    const NAME: &str = "dos1541ii-251968-03.bin";
+    let sized = |p: &std::path::Path, r: Vec<u8>| {
+        if r.len() == 0x4000 {
+            Ok(r)
+        } else {
+            Err(std::io::Error::other(format!("{}: {} bytes, a 1541 ROM has 16384", p.display(), r.len())))
+        }
+    };
+    if let Some(p) = std::env::var_os("R65_DRIVE_ROM") {
+        let p = std::path::PathBuf::from(p);
+        let r = std::fs::read(&p).map_err(|e| std::io::Error::other(format!("R65_DRIVE_ROM={} (a file): {e}", p.display())))?;
+        return sized(&p, r);
     }
-    for d in ["/opt/homebrew/opt/vice/share/vice/DRIVES", "/usr/local/opt/vice/share/vice/DRIVES", "/usr/share/vice/DRIVES"]
-    {
-        if let Ok(r) = std::fs::read(format!("{}/dos1541ii-251968-03.bin", d)) {
-            return Ok(r);
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("R65_C64_ROMS").map(Into::into).into_iter().collect();
+    dirs.extend(crate::c64::vice_dirs("DRIVES"));
+    for d in &dirs {
+        let p = d.join(NAME);
+        if let Ok(r) = std::fs::read(&p) {
+            return sized(&p, r);
         }
     }
-    Err(std::io::Error::other("1541-II ROM not found: install VICE or set R65_DRIVE_ROM"))
+    Err(std::io::Error::other(format!(
+        "1541-II ROM {NAME} not found in {}: install VICE with its ROMs, put it next to the C64 ROMs \
+         (R65_C64_ROMS) or set R65_DRIVE_ROM to the file",
+        dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+    )))
 }
 
 /// The serial bus, as VICE's `iecbus_t` for the C64 and unit 8. Bits are line levels,
@@ -548,6 +565,10 @@ impl Mech {
             self.req_ref_cycles = 0;
             return;
         }
+        // never backwards: BVC/BVS/PHP rotate one or two cycles ahead before their opcode
+        // fetch, and an opcode fetched from VIA 2's port rotates again at the fetch's own
+        // clock (code running in $1C01); a backward step would wrap to 2^64 cycles
+        let clk = clk.max(self.rot_last_clk);
         self.do_wobble(clk);
         if self.complicated {
             self.rotate_gcr_cycle(clk);
@@ -573,7 +594,8 @@ impl ViaPorts for Via1Ports<'_> {
         (regs[via::PRA] & regs[via::DDRA]) | !regs[via::DDRA]
     }
     fn read_prb(&mut self, regs: &[u8; 16], _: u64) -> u8 {
-        let t = (self.0.iec.drv_port ^ 0x85) | 0x1a; // unit 8: drive id bits 0
+        // VICE: the latch's bits 1, 3, 4 read back where they are inputs; unit 8: id bits 0
+        let t = ((regs[via::PRB] & 0x1a) | self.0.iec.drv_port) ^ 0x85;
         (regs[via::PRB] & regs[via::DDRB]) | (t & !regs[via::DDRB])
     }
     fn store_pra(&mut self, _: u8, _: u8, _: u64) {}
@@ -671,6 +693,7 @@ impl ViaPorts for Via2Ports<'_> {
 }
 
 /// Everything of the drive except its CPU.
+#[derive(Clone)]
 pub struct DriveBus {
     pub ram: Box<[u8; 0x800]>,
     rom: Box<[u8; 0x4000]>,
@@ -799,6 +822,7 @@ fn sets_overflow(op: u8) -> bool {
     )
 }
 
+#[derive(Clone)]
 pub struct Drive1541 {
     pub cpu: Mpu,
     pub bus: DriveBus,
@@ -821,7 +845,8 @@ pub struct Drive1541 {
     pub watch: Vec<u16>,
     pub hits: Vec<DriveHit>,
     watch_bits: Vec<u64>,
-    watch_n: usize,
+    /// The `watch` that `watch_bits` was built from.
+    watch_built: Vec<u16>,
 }
 
 /// A drive instruction at a watched address: C64 clock (the one being caught up with),
@@ -834,6 +859,8 @@ pub struct DriveHit {
     pub a: u8,
     pub x: u8,
     pub y: u8,
+    pub sp: u8,
+    pub p: u8,
 }
 
 impl Drive1541 {
@@ -868,7 +895,7 @@ impl Drive1541 {
             watch: Vec::new(),
             hits: Vec::new(),
             watch_bits: Vec::new(),
-            watch_n: 0,
+            watch_built: Vec::new(),
         })
     }
 
@@ -928,7 +955,7 @@ impl Drive1541 {
         let start = self.bus.clock;
         if !self.watch.is_empty() && self.watched(self.cpu.pc) {
             let c = &self.cpu;
-            self.hits.push(DriveHit { pc: c.pc, main_clock: self.target, clock: start, a: c.a, x: c.x, y: c.y });
+            self.hits.push(DriveHit { pc: c.pc, main_clock: self.target, clock: start, a: c.a, x: c.x, y: c.y, sp: c.sp, p: c.p });
         }
         let op = self.bus.peek(self.cpu.pc);
         if matches!(op, 0x08 | 0x50 | 0x70) {
@@ -960,12 +987,12 @@ impl Drive1541 {
     }
 
     fn watched(&mut self, pc: u16) -> bool {
-        if self.watch_bits.len() != 1024 || self.watch_n != self.watch.len() {
+        if self.watch_bits.len() != 1024 || self.watch != self.watch_built {
             self.watch_bits = vec![0; 1024];
             for &a in &self.watch {
                 self.watch_bits[(a >> 6) as usize] |= 1 << (a & 63);
             }
-            self.watch_n = self.watch.len();
+            self.watch_built = self.watch.clone();
         }
         self.watch_bits[(pc >> 6) as usize] >> (pc & 63) & 1 != 0
     }
@@ -1008,6 +1035,11 @@ impl Drive1541 {
         if self.last_clk < main_clk {
             self.execute(main_clk);
         }
+        self.bus.m.iec.cpu_port
+    }
+
+    /// The bus lines as the drive's last catch-up left them, without running it.
+    pub fn iec_lines(&self) -> u8 {
         self.bus.m.iec.cpu_port
     }
 
@@ -1060,5 +1092,40 @@ mod tests {
         // the 1541's ATN acknowledge logic pulls DATA while ATN and ATNA differ
         assert_eq!(i.cpu_port & 0x80, 0, "DATA pulled by the ATN-acknowledge gate");
         assert_eq!(i.drv_port & 0x80, 0, "the drive sees ATN low");
+    }
+
+    #[test]
+    fn port_b_reads_the_latch_where_its_outputs_are_inputs() {
+        let mut m = Mech::new();
+        let mut regs = [0u8; 16];
+        assert_eq!(Via1Ports(&mut m).read_prb(&regs, 0) & 0x1a, 0, "PRB 0, DDRB 0 (VICE)");
+        regs[via::PRB] = 0x1a;
+        assert_eq!(Via1Ports(&mut m).read_prb(&regs, 0) & 0x1a, 0x1a);
+    }
+
+    #[test]
+    fn a_changed_watch_address_is_the_one_watched() {
+        let mut rom = vec![0xea; 0x4000]; // $C000: NOP, $C001: JMP $C000
+        rom[1..4].copy_from_slice(&[0x4c, 0x00, 0xc0]);
+        rom[0x3ffc..0x3ffe].copy_from_slice(&[0x00, 0xc0]);
+        let mut d = Drive1541::new(&rom, 0).unwrap();
+        d.watch = vec![0xc000];
+        d.execute(200);
+        assert!(!d.hits.is_empty() && d.hits.iter().all(|h| h.pc == 0xc000));
+        d.watch[0] = 0xc001;
+        d.hits.clear();
+        d.execute(400);
+        assert!(!d.hits.is_empty() && d.hits.iter().all(|h| h.pc == 0xc001));
+    }
+
+    #[test]
+    fn rotation_never_runs_backwards() {
+        // BVC/BVS/PHP rotate ahead of their opcode fetch; a fetch from $1C01 then
+        // asks for an earlier clock, which must not wrap to 2^64 cycles of rotation
+        let mut m = Mech::new();
+        m.byte_ready_active |= BRA_MOTOR_ON;
+        m.rotate(100);
+        m.rotate(99);
+        assert_eq!(m.rot_last_clk, 100);
     }
 }

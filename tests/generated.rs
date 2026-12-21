@@ -1,13 +1,15 @@
 //! The generated files match the vendored py65, and the generator's safety nets work.
 //! Needs python3; without it the test says so and passes, unless R65_REQUIRE_PYTHON=1.
 
+mod common;
+
 use std::process::Command;
 
 fn python(args: &[&str]) -> Option<std::process::Output> {
     match Command::new("python3").arg("-I").args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output() {
         Ok(out) => Some(out),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::env::var("R65_REQUIRE_PYTHON").is_err() => {
-            eprintln!("SKIPPED: python3 not found");
+            common::skipped("python3 not found");
             None
         }
         Err(e) => panic!("python3: {e}"),

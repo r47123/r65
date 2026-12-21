@@ -1,5 +1,7 @@
 # VICE 3.10: x64sc -console -default -seed 1 -sound -sounddev wav -soundarg OUT.wav -soundrate 44100
 #   -autostartprgmode 1 +autostart-delay-random -limitcycles 5000000 -autostart sidsound.prg (not in warp mode)
+#   (recorded with -seed right after -default, as written: that power-on RAM differs from r65's;
+#   sidsound.prg reads none of it. New recordings: -default -sound -seed 1, see tests/vice_timing.rs)
 # VICE's wav begins with r65's sample `first`; then FNV-1a 64 of each 4410 samples (16-bit little-endian)
 first 132295
 samples 91488

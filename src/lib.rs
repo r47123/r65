@@ -92,7 +92,8 @@ pub struct Mpu {
     /// cycles (`DEC abs` 6, not 3), and read-modify-write instructions write twice.
     pub real_chip: bool,
     /// Real-chip mode only: a JAM opcode ($02, $12, ... $F2) has stopped the CPU. `step`
-    /// then only lets one cycle pass, and interrupts are ignored, until `reset`.
+    /// then only lets one cycle pass, and interrupts are ignored, until `reset`, also if
+    /// `real_chip` is switched off meanwhile.
     pub jammed: bool,
     jam_op: u8,
 }
@@ -128,7 +129,7 @@ impl Mpu {
     /// Execute one instruction; returns the opcode it fetched (a jammed CPU: the JAM opcode).
     #[inline]
     pub fn step<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u8 {
-        if self.real_chip {
+        if self.real_chip || self.jammed {
             // every bus access is one cycle; excycles as py65 would count them
             let before = self.processor_cycles;
             let jammed = self.jammed;

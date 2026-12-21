@@ -49,10 +49,12 @@ fn text(b: &[u8]) -> String {
 }
 
 impl Psid {
-    /// Parse a `.sid` file as vsid does (`psid_load_file`). Refused: MUS files, BASIC
-    /// RSIDs, tunes for two or three SIDs (r65 has one), the 0x4e multi-SID extension.
+    /// Parse a `.sid` file as vsid does (`psid_load_file`): the header is 0x76 bytes
+    /// (version 1) or 0x7c (2-4) and the data follows it (the header's data offset is not
+    /// used, as in vsid). Refused: MUS files, BASIC RSIDs, tunes for two or three SIDs
+    /// (r65 has one), the 0x4e multi-SID extension.
     pub fn parse(f: &[u8]) -> Result<Psid, String> {
-        if f.len() < 0x76 || !(f.starts_with(b"PSID") || f.starts_with(b"RSID")) {
+        if f.len() < 6 || !(f.starts_with(b"PSID") || f.starts_with(b"RSID")) {
             return Err("not a PSID/RSID file".into());
         }
         let rsid = f[0] == b'R';
@@ -60,20 +62,24 @@ impl Psid {
         if !(1..=4).contains(&version) {
             return Err(format!("PSID version {version:#x} is not supported (1-4)"));
         }
-        let offset = word(f, 6) as usize;
+        let offset = if version == 1 { 0x76 } else { 0x7c };
+        if f.len() < offset {
+            return Err(format!("the header is cut short ({} of {offset:#x} bytes)", f.len()));
+        }
         let (flags, start_page, max_pages, reserved) =
-            if version >= 2 && f.len() >= 0x7c { (word(f, 0x76), f[0x78], f[0x79], word(f, 0x7a)) } else { (0, 0, 0, 0) };
+            if version >= 2 { (word(f, 0x76), f[0x78], f[0x79], word(f, 0x7a)) } else { (0, 0, 0, 0) };
         if flags & 1 != 0 {
             return Err("a Compute! Sidplayer MUS tune (flag bit 0): not supported".into());
         }
         if rsid && flags & 2 != 0 {
             return Err("an RSID tune that runs from BASIC (flag bit 1): not supported".into());
         }
-        if (version >= 3 && reserved >> 8 != 0) || (version >= 4 && reserved & 0xff != 0) {
+        // a second and third SID as vsid takes them (psid.c): an address in $D420-$D7FF
+        // or $DE00 on, bit 4 clear; other values are ignored
+        let extra = |loc: u16| ((0xd420..0xd800).contains(&loc) || loc >= 0xde00) && loc & 0x10 == 0;
+        let (sid2, sid3) = (0xd000 | ((reserved >> 4) & 0x0ff0), 0xd000 | ((reserved << 4) & 0x0ff0));
+        if version >= 3 && (extra(sid2) || (sid3 != 0xd000 && extra(sid3))) {
             return Err("a tune for two or three SIDs: r65 has one".into());
-        }
-        if offset > f.len() || offset < 0x76 {
-            return Err(format!("data offset {offset:#x} outside the file"));
         }
         let mut load = word(f, 8);
         let mut data = &f[offset..];
@@ -183,7 +189,8 @@ impl Psid {
 
     /// Write driver, tune and CBM80 signature into RAM at power-on, as vsid's reset does
     /// (`psid_init_driver`, then `psid_init_tune`). `song` 0 = the header's start song.
-    /// Returns the song that plays.
+    /// Returns the song that plays: the driver keeps the song count in a byte, so a tune
+    /// of 256 songs (or 0) plays song 1 whatever is asked, as in vsid.
     pub fn install(&self, ram: &mut [u8; 0x10000], song: u16) -> u16 {
         // psid_init_driver
         ram[..0x800].fill(0);
@@ -216,7 +223,8 @@ impl Psid {
         ram[backup + 9] = song as u8;
         ram[780..783].fill((song - 1) as u8);
         ram[0x2a6] = 1; // PAL
-        song
+        // the driver: LDY playnum; DEY; CPY playmax; BCC set; LDY #0
+        if (song as u8).wrapping_sub(1) < self.songs as u8 { song } else { 1 }
     }
 }
 
@@ -507,6 +515,38 @@ mod tests {
         two[0x7a] = 0x42; // a second SID at $d420
         two.extend([0x60]);
         assert!(Psid::parse(&two).unwrap_err().contains("two or three SIDs"));
+        // vsid's address checks: $0042 is a third SID at $D420, $4300 an invalid second
+        // one ($D430, bit 4 set) that vsid ignores
+        two[0x7a..0x7c].copy_from_slice(&[0x00, 0x42]);
+        assert!(Psid::parse(&two).unwrap_err().contains("two or three SIDs"));
+        two[0x7a..0x7c].copy_from_slice(&[0x43, 0x00]);
+        assert!(Psid::parse(&two).is_ok());
         assert!(Psid::parse(b"PRG").is_err());
+        // a version 2 header cut short
+        let mut cut = header(0x1000, 0x1000, 0x1003, 1, 0, 0);
+        cut.truncate(0x77);
+        assert!(Psid::parse(&cut).unwrap_err().contains("cut short"));
+    }
+
+    #[test]
+    fn the_data_follows_the_header_whatever_its_offset_says() {
+        // vsid reads the data right after the 0x7c bytes of a version 2 header
+        let mut f = header(0, 0x1000, 0x1003, 1, 0, 0);
+        f[6..8].copy_from_slice(&0x7eu16.to_be_bytes());
+        f.extend([0x00, 0x10, 0xea, 0x60]);
+        let p = Psid::parse(&f).unwrap();
+        assert_eq!((p.load, p.data.as_slice()), (0x1000, &[0xea, 0x60][..]));
+    }
+
+    #[test]
+    fn a_tune_of_256_songs_plays_song_one_as_in_vsid() {
+        let mut f = header(0x1000, 0x1000, 0x1003, 256, 0, 0);
+        f.extend([0x60]);
+        let p = Psid::parse(&f).unwrap();
+        let mut ram = [0u8; 0x10000];
+        assert_eq!(p.install(&mut ram, 42), 1);
+        let mut f = header(0x1000, 0x1000, 0x1003, 255, 0, 0);
+        f.extend([0x60]);
+        assert_eq!(Psid::parse(&f).unwrap().install(&mut ram, 42), 42);
     }
 }

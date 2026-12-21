@@ -20,7 +20,10 @@ VICE 3.10 (GPL-2.0-or-later)
                    vicii-fetch.c, vicii-phi1.c, vicii-chip-model.c: Hannu Nuotio, Daniel
                    Kahlin, Andreas Boose, Ettore Perazzoli), the CIAs' time-of-day clocks
                    (ciacore.c: Andre Fachat, Ettore Perazzoli, Andreas Boose, Alexander
-                   Bluhm, Olaf Seibert)
+                   Bluhm, Olaf Seibert), the disk autostart (autostart.c: Teemu Rantanen,
+                   Ettore Perazzoli, Andre Fachat, Andreas Boose, Thomas Bretz, groepaz),
+                   the keyboard queue (kbdbuf.c: Ettore Perazzoli, Andre Fachat, Andreas
+                   Boose)
   src/via.rs       viacore.c (Andre Fachat, Andreas Boose, Olaf Seibert)
   src/drive1541.rs drive.c, drivecpu.c, drivesync.c, rotation.c,
                    via1d1541.c, via2d.c, iecbus.c, c64cia2.c (Andreas Boose,

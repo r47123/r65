@@ -26,6 +26,11 @@ pub struct InstructionSet {
 /// py65's NMOS 6502 (`py65.devices.mpu6502`).
 pub const MPU6502: InstructionSet = InstructionSet { mnemonic: &tables::MNEMONIC, mode: &tables::MODE };
 
+/// The real chip (`Mpu::real_chip`, c64run's CPU): `MPU6502` with the undocumented opcodes,
+/// named as VICE's monitor names them, so a disassembly keeps in step where py65's shows
+/// `???` and steps one byte.
+pub const NMOS6502: InstructionSet = InstructionSet { mnemonic: &NMOS_MNEMONIC, mode: &NMOS_MODE };
+
 impl InstructionSet {
     /// An instruction set of your own; Err names the first opcode with an unknown mode.
     pub fn new(mnemonic: &'static [&'static str; 256], mode: &'static [&'static str; 256]) -> Result<Self, String> {
@@ -124,9 +129,69 @@ impl Disassembler {
     }
 }
 
+/// The real NMOS 6502's mnemonics: py65's, and for the opcodes py65 leaves out
+/// ("???") the undocumented instructions under the names VICE's monitor gives them
+/// (`monitor/asm6502.c`: JAM, NOOP, SLO, LAX, USBC …).
+#[rustfmt::skip]
+const NMOS_MNEMONIC: [&str; 256] = [
+    "BRK", "ORA", "JAM", "SLO", "NOOP", "ORA", "ASL", "SLO", "PHP", "ORA", "ASL", "ANC", "NOOP", "ORA", "ASL", "SLO",
+    "BPL", "ORA", "JAM", "SLO", "NOOP", "ORA", "ASL", "SLO", "CLC", "ORA", "NOOP", "SLO", "NOOP", "ORA", "ASL", "SLO",
+    "JSR", "AND", "JAM", "RLA", "BIT", "AND", "ROL", "RLA", "PLP", "AND", "ROL", "ANC", "BIT", "AND", "ROL", "RLA",
+    "BMI", "AND", "JAM", "RLA", "NOOP", "AND", "ROL", "RLA", "SEC", "AND", "NOOP", "RLA", "NOOP", "AND", "ROL", "RLA",
+    "RTI", "EOR", "JAM", "SRE", "NOOP", "EOR", "LSR", "SRE", "PHA", "EOR", "LSR", "ASR", "JMP", "EOR", "LSR", "SRE",
+    "BVC", "EOR", "JAM", "SRE", "NOOP", "EOR", "LSR", "SRE", "CLI", "EOR", "NOOP", "SRE", "NOOP", "EOR", "LSR", "SRE",
+    "RTS", "ADC", "JAM", "RRA", "NOOP", "ADC", "ROR", "RRA", "PLA", "ADC", "ROR", "ARR", "JMP", "ADC", "ROR", "RRA",
+    "BVS", "ADC", "JAM", "RRA", "NOOP", "ADC", "ROR", "RRA", "SEI", "ADC", "NOOP", "RRA", "NOOP", "ADC", "ROR", "RRA",
+    "NOOP", "STA", "NOOP", "SAX", "STY", "STA", "STX", "SAX", "DEY", "NOOP", "TXA", "ANE", "STY", "STA", "STX", "SAX",
+    "BCC", "STA", "JAM", "SHA", "STY", "STA", "STX", "SAX", "TYA", "STA", "TXS", "SHS", "SHY", "STA", "SHX", "SHA",
+    "LDY", "LDA", "LDX", "LAX", "LDY", "LDA", "LDX", "LAX", "TAY", "LDA", "TAX", "LXA", "LDY", "LDA", "LDX", "LAX",
+    "BCS", "LDA", "JAM", "LAX", "LDY", "LDA", "LDX", "LAX", "CLV", "LDA", "TSX", "LAS", "LDY", "LDA", "LDX", "LAX",
+    "CPY", "CMP", "NOOP", "DCP", "CPY", "CMP", "DEC", "DCP", "INY", "CMP", "DEX", "SBX", "CPY", "CMP", "DEC", "DCP",
+    "BNE", "CMP", "JAM", "DCP", "NOOP", "CMP", "DEC", "DCP", "CLD", "CMP", "NOOP", "DCP", "NOOP", "CMP", "DEC", "DCP",
+    "CPX", "SBC", "NOOP", "ISB", "CPX", "SBC", "INC", "ISB", "INX", "SBC", "NOP", "USBC", "CPX", "SBC", "INC", "ISB",
+    "BEQ", "SBC", "JAM", "ISB", "NOOP", "SBC", "INC", "ISB", "SED", "SBC", "NOOP", "ISB", "NOOP", "SBC", "INC", "ISB",
+];
+
+/// The addressing modes to `NMOS_MNEMONIC` (py65's mode names).
+#[rustfmt::skip]
+const NMOS_MODE: [&str; 256] = [
+    "imp", "inx", "imp", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "acc", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+    "abs", "inx", "imp", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "acc", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+    "imp", "inx", "imp", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "acc", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+    "imp", "inx", "imp", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "acc", "imm", "ind", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+    "imm", "inx", "imm", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "imp", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpy", "zpy", "imp", "aby", "imp", "aby", "abx", "abx", "aby", "aby",
+    "imm", "inx", "imm", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "imp", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpy", "zpy", "imp", "aby", "imp", "aby", "abx", "abx", "aby", "aby",
+    "imm", "inx", "imm", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "imp", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+    "imm", "inx", "imm", "inx", "zpg", "zpg", "zpg", "zpg", "imp", "imm", "imp", "imm", "abs", "abs", "abs", "abs",
+    "rel", "iny", "imp", "iny", "zpx", "zpx", "zpx", "zpx", "imp", "aby", "imp", "aby", "abx", "abx", "abx", "abx",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_real_chip_keeps_in_step_over_undocumented_opcodes() {
+        let d = Disassembler::with(NMOS6502, AddressParser::new());
+        let mem = [0xaf, 0x34, 0x12, 0x4c, 0x10, 0x08];
+        assert_eq!(d.instruction_at(|a| mem[a as usize], 0), (3, "LAX $1234".to_string()));
+        assert_eq!(d.instruction_at(|a| mem[a as usize], 3), (3, "JMP $0810".to_string()));
+        // py65's own opcodes are unchanged; none is left without a name
+        for op in 0..=255u8 {
+            if MPU6502.mnemonic(op) != "???" {
+                assert_eq!((NMOS6502.mnemonic(op), NMOS6502.mode(op)), (MPU6502.mnemonic(op), MPU6502.mode(op)));
+            }
+            assert_ne!(NMOS6502.mnemonic(op), "???");
+            assert!(MODES.contains(&NMOS6502.mode(op)));
+        }
+    }
 
     #[test]
     fn modes_of_your_own_are_checked() {

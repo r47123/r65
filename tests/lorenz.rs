@@ -11,8 +11,11 @@
 //! one by one from a fresh machine, in real-chip mode, on all CPU cores.
 //!
 //! `tools/fetch-testdata.sh lorenz` fetches the two disk images at a pinned revision
-//! (SHA-256 checked) and unpacks them with c1541. Without them the test says so and
-//! passes, unless R65_REQUIRE_LORENZ=1. Needs the C64 ROMs too.
+//! (SHA-256 checked) and unpacks them with c1541. Without either set the test says so and
+//! passes, unless R65_REQUIRE_LORENZ=1 or R65_LORENZ_DIR names a folder; one set without
+//! the other, or a set short of 262, fails. Needs the C64 ROMs too.
+
+mod common;
 
 use r65::c64::{Roms, C64};
 use std::path::PathBuf;
@@ -43,21 +46,23 @@ fn run(roms: &Roms, prg: &[u8], old_cia: bool) -> Result<(), String> {
 
 #[test]
 fn all_262_programs_pass_on_both_cia_chips() {
-    let dir = std::env::var_os("R65_LORENZ_DIR")
+    let named = std::env::var_os("R65_LORENZ_DIR");
+    let dir = named
+        .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/lorenz"));
-    let must = std::env::var_os("R65_REQUIRE_LORENZ").is_some();
-    let skip = |why: String| {
-        assert!(!must, "{why}");
-        eprintln!("SKIPPED: {why}; run tools/fetch-testdata.sh lorenz (R65_REQUIRE_LORENZ=1 makes this fail)");
-    };
+    // skipped only when neither set is there and no folder was named; half a set fails
+    let must = named.is_some() || std::env::var_os("R65_REQUIRE_LORENZ").is_some();
+    if !must && !dir.join("new").exists() && !dir.join("old").exists() {
+        return common::skipped(&format!(
+            "no {}/new or old; run tools/fetch-testdata.sh lorenz (R65_REQUIRE_LORENZ=1 makes this fail)",
+            dir.display()
+        ));
+    }
     // (chip, name, program)
     let mut programs: Vec<(&str, String, Vec<u8>)> = Vec::new();
     for chip in ["new", "old"] {
-        let entries = match std::fs::read_dir(dir.join(chip)) {
-            Ok(d) => d,
-            Err(e) => return skip(format!("{}: {e}", dir.join(chip).display())),
-        };
+        let entries = std::fs::read_dir(dir.join(chip)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(chip).display()));
         let before = programs.len();
         for e in entries {
             let e = e.unwrap();
@@ -65,10 +70,7 @@ fn all_262_programs_pass_on_both_cia_chips() {
         }
         assert_eq!(programs.len() - before, 262, "{}", dir.join(chip).display());
     }
-    let roms = match Roms::find() {
-        Ok(r) => r,
-        Err(e) => return skip(e.to_string()),
-    };
+    let Some(roms) = common::roms() else { return };
     programs.sort();
 
     let next = AtomicUsize::new(0);

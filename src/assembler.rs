@@ -161,17 +161,16 @@ fn split_statement(s: &str) -> Option<(String, String, String)> {
         return None;
     }
     let spaces = |from: usize| c[from.min(c.len())..].iter().take_while(|&&ch| py_isspace(ch)).count();
-    let tail_ok = |from: usize| {
-        let mut paren = false;
-        c[from..].iter().all(|&ch| match ch {
-            ')' if !paren => {
-                paren = true;
-                true
-            }
-            ',' | 'x' | 'X' | 'y' | 'Y' => true,
-            ch => py_isspace(ch),
-        })
-    };
+    // tail_ok(i): c[i..] is only `,xXyY`, blanks and at most one `)`; counted once from
+    // the end, so trying every split stays linear
+    let mut parens_from = vec![0usize; c.len() + 1];
+    let mut clean_from = vec![true; c.len() + 1];
+    for i in (0..c.len()).rev() {
+        let ch = c[i];
+        parens_from[i] = parens_from[i + 1] + (ch == ')') as usize;
+        clean_from[i] = clean_from[i + 1] && (matches!(ch, ')' | ',' | 'x' | 'X' | 'y' | 'Y') || py_isspace(ch));
+    }
+    let tail_ok = |from: usize| clean_from[from] && parens_from[from] <= 1;
     let digit = matches!(c.get(3), Some('0'..='7'));
     for p in if digit { vec![4, 3] } else { vec![3] } {
         for k in (1..=spaces(p)).rev() {

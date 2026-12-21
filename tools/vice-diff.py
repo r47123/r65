@@ -5,13 +5,18 @@
                                   [--seed N] [--disk D64] [--keep DIR]
                                   [--vice-args "..."] [--c64run-args "..."]
 
-PROGRAM is a .prg (or a .d64, started from its first file); both machines start it the
-same way (`x64sc -autostartprgmode 1 +autostart-delay-random`, c64run's default).
+PROGRAM is a .prg or a .d64. Both machines start it the same way: a .prg with
+`x64sc -autostartprgmode 1 +autostart-delay-random` (c64run's default), a .d64 from its
+first file through LOAD"*",8,1 and RUN, with a 1541 that has the disk (c64run's default
+for a .d64, at VICE's moment).
+
+--vice-args and --c64run-args take one value with the extra options, in quotes when there
+are several: `--c64run-args --collisions` and `--c64run-args="--collisions --old-cia"`.
 
 --at K stops VICE after K instructions (counted from power-on) and runs c64run to the
 clock VICE stopped at, then compares: the instruction count, the clock, PC, A, X, Y, SP,
 the flags, all 64 KB of RAM (under the ROMs and I/O too), the colour RAM and the VIC's
-registers. With the same --seed in both (default 1, VICE's -seed) the power-on RAM is the
+registers (read from the chips in both, whatever $01 says). With the same --seed in both (default 1, VICE's -seed) the power-on RAM is the
 same byte for byte, so uninitialised memory compares too.
 
 --find bisects between K0 (default: the instruction at which the program starts; c64run
@@ -23,7 +28,8 @@ points (default 8) and bisects below the first that differs; a difference that o
 closes between two scan points is missed (more points, or --from/--cycles, narrow it).
 Each probe runs VICE (twice, side by side) and c64run from power-on: a few seconds.
 
-VICE runs without a drive unless --disk is given (then both have a 1541 with that disk),
+VICE runs without a drive unless --disk is given or PROGRAM is a .d64 (then both have a
+1541 with that disk),
 and with its SID clocked (a wav device writing to /dev/null): without a sound device VICE
 does not run its SID, and $D41B/$D41C read stale values. Needs x64sc (VICE 3.10).
 --keep DIR keeps both machines' dumps of the last probe.
@@ -32,6 +38,7 @@ import argparse
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,17 +48,17 @@ C64RUN = os.path.join(HERE, "target", "release", "c64run")
 VIC_REGS = 0x2F
 
 
-def vice_args(a):
+def vice_args(a, disk=None):
     v = ["x64sc", "-console", "-default", "-warp", "-jamaction", "1",
          "-autostartprgmode", "1", "+autostart-delay-random", "-seed", str(a.seed),
          "-sound", "-sounddev", "wav", "-soundarg", "/dev/null", "-soundwarpmode", "1"]
-    v += ["-8", a.disk] if a.disk else ["-drive8type", "0"]
+    v += ["-8", disk] if disk else ["-drive8type", "0"]
     return v + shlex.split(a.vice_args)
 
 
 def c64run_args(a):
     c = ["--seed", str(a.seed)]
-    if a.disk:
+    if a.disk and not a.d64:   # a .d64 PROGRAM is in the drive already
         c += ["--disk", a.disk]
     return c + shlex.split(a.c64run_args)
 
@@ -70,21 +77,35 @@ def vice_at(a, k, d):
             if os.path.exists(f):
                 os.remove(f)
         cmds = [f"bank {bank}"]
+        # the second checkpoint (same hit) deletes both; VICE then runs on to -limitcycles
+        # (a checkpoint's "quit" does not end it)
         for i, c in enumerate([f'bsave \\"{out}\\" 0 0 ffff', "delete"], 1):
             cmds += ["trace exec 0 ffff", f"ignore {i} {k:x}", f'command {i} "{c}"']
         with open(cf, "w") as f:
             f.write("\n".join(cmds) + "\n")
-        args = vice_args(a) + ["-moncommands", cf, "-monlog", "-monlogname", log,
-                               "-limitcycles", str(a.vice_limit), "-autostart", a.program]
-        runs[bank] = (subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        # each VICE run gets its own copy of the disk: a program that saves must not
+        # write into the caller's image, nor into the other run's
+        disk = a.disk or (a.program if a.d64 else None)
+        own = None
+        if disk:
+            own = os.path.join(d, f"vice_{bank}.d64")
+            shutil.copyfile(disk, own)
+        args = vice_args(a, own) + ["-moncommands", cf, "-monlog", "-monlogname", log,
+                               "-limitcycles", str(a.vice_limit), "-autostart", own if a.d64 else a.program]
+        # in d: VICE leaves a monitor.log in its working directory
+        runs[bank] = (subprocess.Popen(args, cwd=d, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL), out, log)
-    for p, _, _ in runs.values():
-        try:
+    try:
+        for p, _, _ in runs.values():
             p.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            return None
-    if not all(os.path.exists(f) for _, f, _ in runs.values()):
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        for p, _, _ in runs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    if not all(os.path.exists(f) and os.path.getsize(f) == 0x10000 for _, f, _ in runs.values()):
         return None
     text = open(runs["ram"][2], encoding="latin-1").read()
     # the checkpoint's hit (the monitor's start-up stop at $FCE2 prints a line too)
@@ -106,19 +127,28 @@ def c64run_at(a, clock, d):
     if os.path.exists(ram):
         os.remove(ram)
     args = [C64RUN, a.program, "--cycles", str(clock), "--ram", ram,
-            "--peek", "0xd800:1024", "--peek", f"0xd000:{VIC_REGS}"] + c64run_args(a)
+            "--peek", "io:0xd800:1024", "--peek", f"io:0xd000:{VIC_REGS}"] + c64run_args(a)
     out = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=600)
     text = out.stdout + out.stderr
     m = re.search(r"^ran (\d+) cycles .*?; (\d+) instructions", text, re.M)
-    c = re.search(r"cpu: Mpu \{ a: (\d+), x: (\d+), y: (\d+), sp: (\d+), p: (\d+), pc: (\d+)", text)
+    c = re.search(r"^cpu: pc \$(\w+) a \$(\w+) x \$(\w+) y \$(\w+) sp \$(\w+) p \$(\w+)", text, re.M)
     if not m or not c or not os.path.exists(ram):
         sys.exit("c64run gave no state: " + (text.strip().splitlines() or ["(no output)"])[-1])
-    peeks = dict(re.findall(r"^peek \$(\w{4}): ([0-9a-f ]+)$", text, re.M))
-    a_, x, y, sp, p, pc = map(int, c.groups())
+    # --peek prints 16 bytes a row: put the rows back together by address
+    mem = {}
+    for at, row in re.findall(r"^peek \$(\w{4}): ([0-9a-f ]+)$", text, re.M):
+        for i, b in enumerate(bytes.fromhex(row)):
+            mem[int(at, 16) + i] = b
+
+    def dump(base, n):
+        if any(base + i not in mem for i in range(n)):
+            sys.exit(f"c64run's dump of ${base:04x}-${base + n - 1:04x} is incomplete")
+        return bytes(mem[base + i] for i in range(n))
+    pc, a_, x, y, sp, p = (int(g, 16) for g in c.groups())
     st = re.search(r"started after (\d+) cycles", text)
     return {"started": int(st.group(1)) if st else None, "k": int(m.group(2)), "clock": int(m.group(1)), "pc": pc, "a": a_, "x": x, "y": y,
             "sp": sp, "p": p, "ram": open(ram, "rb").read(),
-            "color": bytes.fromhex(peeks["d800"]), "vic": bytes.fromhex(peeks["d000"])}
+            "color": dump(0xD800, 1024), "vic": dump(0xD000, VIC_REGS)}
 
 
 def differences(v, r):
@@ -135,6 +165,7 @@ def differences(v, r):
         out.append("registers (VICE/c64run): " + ", ".join(regs))
     for key, base, mask, what in (("ram", 0, 0xFF, "RAM"), ("color", 0xD800, 0x0F, "colour RAM"),
                                   ("vic", 0xD000, 0xFF, "VIC registers")):
+        assert len(v[key]) == len(r[key]), f"{what}: {len(v[key])} bytes from VICE, {len(r[key])} from c64run"
         diff = [i for i, (x, y) in enumerate(zip(v[key], r[key])) if (x ^ y) & mask]
         if diff:
             show = ", ".join(f"${base + i:04x} {v[key][i] & mask:02x}/{r[key][i] & mask:02x}" for i in diff[:12])
@@ -168,10 +199,21 @@ def main():
     ap.add_argument("--keep")
     ap.add_argument("--vice-args", default="")
     ap.add_argument("--c64run-args", default="")
-    a = ap.parse_args()
+    # `--c64run-args --collisions`: argparse takes a value starting with `-` for an option,
+    # so join the next word to the option as `--c64run-args=--collisions` does
+    argv, rest = [], sys.argv[1:]
+    while rest:
+        w = rest.pop(0)
+        if w in ("--vice-args", "--c64run-args") and rest:
+            w += "=" + rest.pop(0)
+        argv.append(w)
+    a = ap.parse_args(argv)
     if (a.at is None) == (not a.find):
         ap.error("give --at K or --find")
     a.program = os.path.abspath(a.program)
+    a.d64 = a.program.lower().endswith(".d64")
+    if a.d64 and a.disk and os.path.abspath(a.disk) != a.program:
+        ap.error("PROGRAM is a .d64 and in the drive already: leave out --disk")
     if a.disk:
         a.disk = os.path.abspath(a.disk)
     subprocess.run(["cargo", "build", "--release", "-q", "--bin", "c64run"], cwd=HERE, check=True)

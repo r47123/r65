@@ -13,8 +13,12 @@
 //! - The timer events are VICE's alarms: they fire when the CPU starts an instruction at or
 //!   after their clock, or before a register access that needs them (strictly earlier ones).
 //!
-//! Not emulated: the shift register (the 1541's DOS does not use it; its register is kept),
-//! the port latches (VICE builds without them), the parallel cable.
+//! Not emulated: the shift register (the 1541's DOS does not use it; its register is kept,
+//! but no bit is shifted and its interrupt never comes, so drive code that sends or
+//! receives through it waits for ever), CA2, CB1 and CB2 as inputs from outside (only CA1
+//! has an entry, `signal_ca1`: in the 1541 the others are outputs or unconnected; CB2's
+//! handshake output goes low and stays low), the port latches (VICE builds without them),
+//! the parallel cable.
 //!
 //! Modified: translated from C/C++ to Rust and adapted to r65's machine model, December 2026.
 
@@ -174,7 +178,8 @@ impl Via {
 
     fn t1(&self, rclk: u64) -> u16 {
         if rclk < self.t1reload {
-            (self.t1reload - rclk - FULL_CYCLE_2) as u16
+            // unsigned in VICE too: one cycle before the reload it wraps to $FFFF
+            self.t1reload.wrapping_sub(rclk).wrapping_sub(FULL_CYCLE_2) as u16
         } else {
             let full = self.tal + FULL_CYCLE_2;
             let partial = (rclk - self.t1reload) % full;
