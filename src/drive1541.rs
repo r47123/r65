@@ -27,15 +27,17 @@
 //!
 //! The first time the disk turns in write mode the drive switches for good, as VICE does,
 //! from the simple model to VICE's simulation of the read/write circuit at 16 MHz
-//! (`rotation_1541_gcr_cycle`, `Circuit`).
+//! (`rotation_1541_gcr_cycle`, `Circuit`). A .g64 or .p64 turns under that simulation from
+//! the start.
 //!
 //! Not emulated: attach/detach delays (a disk inserted before the drive starts has none
-//! in VICE either), no parallel cable, no G64, no second drive.
+//! in VICE either), no parallel cable, no second drive.
 //! The 1541 and 1541-II differ only in their ROMs (`R65_DRIVE_ROM` picks another).
 //!
 //! Modified: translated from C/C++ to Rust and adapted to r65's machine model, December 2026.
 
-use crate::gcr::{self, GcrDisk};
+use crate::gcr::{self, GcrDisk, Kind};
+use crate::p64;
 use crate::via::{self, Via, ViaPorts};
 use crate::{Bus, Mpu, INTERRUPT, OVERFLOW};
 
@@ -47,6 +49,26 @@ const BRA_MOTOR_ON: u8 = 0x04;
 const ROT_SPEED_BPS: [u64; 4] = [250_000, 266_667, 285_714, 307_692];
 const WOBBLE_FREQ: f64 = 75.0;
 const WOBBLE_AMP: f32 = 200.0;
+
+/// The sine of the wobble's angle (0 to a little over 2 pi). VICE takes the C library's
+/// `sinf`, which differs in the last bit from system to system; this one is the same
+/// everywhere (WebAssembly too), so that equal runs stay equal. `sine_is_sinf` compares the
+/// wobble it gives with the C library's.
+fn sine(x: f32) -> f32 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let x = x as f64;
+    let n = (x / PI + 0.5).floor();
+    let r = x - n * PI; // -pi/2..pi/2
+    debug_assert!(r.abs() <= FRAC_PI_2 + 1e-9);
+    // Taylor up to r^19: the next term is below 1e-15
+    let (r2, mut t, mut k) = (r * r, 0.0, 19.0);
+    while k > 1.0 {
+        t = (1.0 + t) * -r2 / (k * (k - 1.0));
+        k -= 2.0;
+    }
+    let s = r + r * t;
+    (if n as i64 & 1 == 0 { s } else { -s }) as f32
+}
 /// `BUS_READ_DELAY`: a VIA2 port read runs the read circuit this many 16 MHz cycles ahead.
 const BUS_READ_DELAY: u64 = 14;
 
@@ -97,6 +119,10 @@ pub struct Iec {
     old_atn: u8,
 }
 
+crate::state::walk_fields!(Iec {
+    cpu_bus, cpu_port, drv_data, drv_bus, drv_port, old_atn,
+});
+
 impl Iec {
     fn new() -> Self {
         Iec { cpu_bus: 0xff, cpu_port: 0xff, drv_data: 0xff, drv_bus: 0xff, drv_port: 0x85, old_atn: 0x10 }
@@ -132,7 +158,14 @@ struct Circuit {
     /// Reference cycles already simulated ahead of the CPU (a port read's bus delay).
     ref_advance: u64,
     xorshift: u32,
+    /// The head's place on a .p64's track, in 16 MHz cycles.
+    pulse_head: u32,
 }
+
+crate::state::walk_fields!(Circuit {
+    ue7_dcba, ue7_counter, uf4_counter, fr_randcount, filter_counter, filter_state, filter_last_state,
+    write_flux, so_delay, cycle_index, ref_advance, xorshift, pulse_head,
+});
 
 impl Circuit {
     fn new() -> Self {
@@ -149,6 +182,7 @@ impl Circuit {
             cycle_index: 0,
             ref_advance: 0,
             xorshift: 0x1234_abcd,
+            pulse_head: 0,
         }
     }
 
@@ -188,8 +222,8 @@ pub struct Mech {
     read_write_mode: u8,
     /// VIA2 asked for the SO pin (V flag) during the current instruction.
     so: bool,
-    /// VICE's `complicated_image_loaded`: set for good the first time the disk turns in
-    /// write mode; from then on the read/write circuit is simulated at 16 MHz (`Circuit`).
+    /// VICE's `complicated_image_loaded`: a .g64 or .p64 is in, or (until another disk is
+    /// put in) the disk has turned in write mode; from then on the read/write circuit is simulated at 16 MHz (`Circuit`).
     complicated: bool,
     /// `req_ref_cycles`: 16 MHz cycles a port read asks the circuit to run ahead.
     req_ref_cycles: u64,
@@ -197,6 +231,12 @@ pub struct Mech {
     pub iec: Iec,
     pub led: bool,
 }
+
+crate::state::walk_fields!(Mech {
+    disk, read_only, half_track, head_offset, track_size, accum, rot_last_clk, last_read_data, last_write_data,
+    bit_counter, speed_zone, wobble_sin, wobble_factor, byte_ready_active, byte_ready_level, byte_ready_edge,
+    gcr_read, gcr_write_value, read_write_mode, so, complicated, req_ref_cycles, c, iec, led,
+});
 
 impl Mech {
     fn new() -> Self {
@@ -279,7 +319,7 @@ impl Mech {
         if self.wobble_sin as f64 > tau {
             self.wobble_sin = (self.wobble_sin as f64 - tau) as f32;
         }
-        self.wobble_factor = (0.5f32 + (self.wobble_sin.sin() * (WOBBLE_AMP * 32.0)) / 3.0) as i32;
+        self.wobble_factor = (0.5f32 + (sine(self.wobble_sin) * (WOBBLE_AMP * 32.0)) / 3.0) as i32;
     }
 
     fn track_byte(&self, i: usize) -> u32 {
@@ -399,7 +439,11 @@ impl Mech {
             if ref_cycles > self.c.ref_advance {
                 ref_cycles -= self.c.ref_advance;
                 self.c.ref_advance = advance;
-                self.rotate_gcr(ref_cycles);
+                if self.disk.as_ref().is_some_and(|d| d.kind == Kind::P64) {
+                    self.rotate_p64(ref_cycles);
+                } else {
+                    self.rotate_gcr(ref_cycles);
+                }
             } else {
                 self.c.ref_advance -= ref_cycles;
             }
@@ -531,6 +575,133 @@ impl Mech {
                 }
             }
             self.c.cycle_index = self.c.cycle_index.wrapping_add(todo as u32);
+            ref_cycles -= todo;
+        }
+    }
+
+    /// `rotation_1541_p64`: the same circuit under a track of flux pulses, `ref_cycles`
+    /// cycles of the 16 MHz clock long. (VICE looks for a weak pulse with a random number
+    /// that stays 0: one stronger than half is always read, a weaker one never.)
+    fn rotate_p64(&mut self, mut ref_cycles: u64) {
+        let Some(disk) = &mut self.disk else { return };
+        let pulses = &mut disk.pulses[self.half_track - 2];
+        let writing = self.read_write_mode == 0;
+        let c = &mut self.c;
+        let mut head_write = false;
+        // the next pulse, and the cycles to it (or to the end of the track)
+        let mut next = pulses.partition_point(|p| p.0 <= c.pulse_head);
+        let distance = |pulses: &[p64::Pulse], next: usize, head: u32| {
+            (pulses.get(next).map_or(p64::TURN, |p| p.0) - head) as u64
+        };
+        let mut delta = distance(pulses, next, c.pulse_head);
+        while ref_cycles > 0 {
+            let mut todo = delta;
+            if todo <= 1 {
+                todo = 1;
+            } else {
+                todo = todo.min(ref_cycles);
+                if c.ue7_counter < 16 {
+                    todo = todo.min((16 - c.ue7_counter) as u64);
+                }
+                if !writing && c.filter_counter < 40 {
+                    todo = todo.min((40 - c.filter_counter) as u64);
+                }
+                if !writing && c.fr_randcount > 0 {
+                    todo = todo.min(c.fr_randcount as u64);
+                }
+                if c.so_delay > 0 {
+                    todo = todo.min(c.so_delay as u64);
+                }
+            }
+            if c.so_delay != 0 {
+                c.so_delay -= todo as i32;
+                if c.so_delay == 0 {
+                    self.byte_ready_edge = true;
+                    self.byte_ready_level = true;
+                }
+            }
+            c.ue7_counter += todo as i32;
+            if !writing {
+                // the 2.5 us flux filter
+                if c.filter_counter < 40 {
+                    c.filter_counter += todo as i32;
+                }
+                if c.filter_counter >= 40 && c.filter_state != c.filter_last_state {
+                    c.filter_last_state = c.filter_state;
+                    c.uf4_counter = 0;
+                    c.ue7_counter = c.ue7_dcba;
+                    c.fr_randcount = ((c.next_uint() >> 16) % 31) + 289;
+                } else {
+                    c.fr_randcount = c.fr_randcount.wrapping_sub(todo as u32);
+                    if c.fr_randcount == 0 {
+                        c.uf4_counter = 0;
+                        c.ue7_counter = c.ue7_dcba;
+                        c.fr_randcount = ((c.next_uint() >> 16) % 367) + 33;
+                    }
+                }
+            }
+            if c.ue7_counter == 16 {
+                c.ue7_counter = c.ue7_dcba;
+                c.uf4_counter = (c.uf4_counter + 1) & 0xf;
+                if c.uf4_counter & 3 == 2 {
+                    self.last_read_data =
+                        ((self.last_read_data << 1) & 0x3fe) | (((c.uf4_counter + 0x1c) >> 4) & 1) as u32;
+                    head_write = writing && self.last_write_data & 0x80 != 0;
+                    self.last_write_data <<= 1;
+                    if !writing && self.last_read_data == 0x3ff {
+                        self.bit_counter = 0; // SYNC
+                    } else {
+                        self.bit_counter += 1;
+                        if self.bit_counter == 8 {
+                            self.bit_counter = 0;
+                            if writing {
+                                self.last_write_data = self.gcr_write_value;
+                            } else {
+                                self.gcr_read = self.last_read_data as u8;
+                                self.last_write_data = self.gcr_read;
+                            }
+                            if self.byte_ready_active & BRA_BYTE_READY != 0 {
+                                c.so_delay = 16 - (c.cycle_index.wrapping_add(todo as u32 - 1) & 15) as i32;
+                                if c.so_delay < 10 {
+                                    c.so_delay += 16;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            delta = delta.saturating_sub(todo);
+            c.pulse_head += todo as u32;
+            if c.pulse_head >= p64::TURN {
+                c.pulse_head -= p64::TURN;
+                next = pulses.partition_point(|p| p.0 < c.pulse_head);
+                delta = distance(pulses, next, c.pulse_head);
+            }
+            let here = pulses.get(next).is_some_and(|p| p.0 == c.pulse_head);
+            if writing {
+                if !head_write && here {
+                    pulses.remove(next);
+                } else if head_write {
+                    if here {
+                        pulses[next].1 = u32::MAX;
+                    } else {
+                        pulses.insert(next, (c.pulse_head, u32::MAX));
+                    }
+                    next += 1;
+                    head_write = false;
+                }
+                delta = distance(pulses, next, c.pulse_head);
+            } else if delta == 0 {
+                if here {
+                    if pulses[next].1 > 0x8000_0000 {
+                        c.filter_state ^= 1;
+                        c.filter_counter = 0;
+                    }
+                    next += 1;
+                }
+                delta = distance(pulses, next, c.pulse_head);
+            }
+            c.cycle_index = c.cycle_index.wrapping_add(todo as u32);
             ref_cycles -= todo;
         }
     }
@@ -707,6 +878,12 @@ pub struct DriveBus {
     irq_clk: u64,
 }
 
+crate::state::walk_fields!(DriveBus {
+    ram, via1, via2, m, clock, last_data, irq_clk,
+} skip {
+    rom,
+});
+
 impl DriveBus {
     fn irq_line(&self) -> bool {
         self.via1.irq || self.via2.irq
@@ -830,6 +1007,8 @@ pub struct Drive1541 {
     last_clk: u64,
     stop_clk: u64,
     accum: u64,
+    /// Its cycles per C64 cycle (`SYNC_FACTOR`).
+    sync_factor: u64,
     reset_pending: bool,
     /// The last instruction's opcode and whether it was a taken branch that stayed in its
     /// page (it delays an interrupt by a cycle); the I flag before it.
@@ -848,6 +1027,14 @@ pub struct Drive1541 {
     /// The `watch` that `watch_bits` was built from.
     watch_built: Vec<u16>,
 }
+
+crate::state::walk_fields!(Drive1541 {
+    cpu, bus, last_clk, stop_clk, accum, sync_factor, reset_pending, last_op, last_branch_delay, i_before, target,
+} skip {
+    watch, hits, watch_bits, watch_built,
+} tools {
+    instructions,
+});
 
 /// A drive instruction at a watched address: C64 clock (the one being caught up with),
 /// drive clock, registers.
@@ -886,6 +1073,7 @@ impl Drive1541 {
             last_clk: main_clk,
             stop_clk: 0,
             accum: 0,
+            sync_factor: SYNC_FACTOR,
             reset_pending: true,
             last_op: 0xea,
             last_branch_delay: false,
@@ -899,9 +1087,19 @@ impl Drive1541 {
         })
     }
 
-    /// Put a .d64 in the drive.
+    /// The C64 runs at this clock (PAL's by default).
+    pub(crate) fn set_c64_clock(&mut self, hz: u64) {
+        self.sync_factor = 65536 * 1_000_000 / hz;
+    }
+
+    pub(crate) fn rom(&self) -> &[u8] {
+        &self.bus.rom[..]
+    }
+
+    /// Put a disk in the drive.
     pub fn insert(&mut self, disk: GcrDisk) {
         let m = &mut self.bus.m;
+        m.complicated = disk.kind != Kind::D64;
         m.disk = Some(disk);
         m.track_size = 0;
         let ht = m.half_track;
@@ -1011,7 +1209,7 @@ impl Drive1541 {
         while cycles != 0 {
             let t = cycles.min(0x10000);
             cycles -= t;
-            self.accum += SYNC_FACTOR * t;
+            self.accum += self.sync_factor * t;
             self.stop_clk += self.accum >> 16;
             self.accum &= 0xffff;
         }
@@ -1075,6 +1273,26 @@ impl Drive1541 {
 mod tests {
     use super::*;
 
+    /// Every angle the wobble can have, f32 by f32 (1.09 thousand million; about half a minute):
+    /// `cargo test --release sine_is_sinf -- --ignored --nocapture`
+    #[test]
+    #[ignore = "every f32 from 0 to 2 pi"]
+    fn sine_is_sinf() {
+        let factor = |s: f32| (0.5f32 + (s * (WOBBLE_AMP * 32.0)) / 3.0) as i32;
+        let end = (2.0 * std::f64::consts::PI) as f32;
+        let (mut bits, mut factors) = (0u64, 0u64);
+        for b in 0..=end.to_bits() + 1 {
+            let x = f32::from_bits(b);
+            let (a, c) = (sine(x), x.sin());
+            bits += (a != c) as u64;
+            if factor(a) != factor(c) {
+                factors += 1;
+                println!("angle {x:?}: {} with the C library's sine {}", factor(a), factor(c));
+            }
+        }
+        println!("{} angles, {bits} sines and {factors} wobbles differ from the C library's", end.to_bits() + 2);
+    }
+
     #[test]
     fn sync_factor_is_vices() {
         assert_eq!(SYNC_FACTOR, 66517);
@@ -1127,5 +1345,104 @@ mod tests {
         m.rotate(100);
         m.rotate(99);
         assert_eq!(m.rot_last_clk, 100);
+    }
+
+    /// A disk on track 1 as a .d64, the .g64 of its tracks and the .p64 of their one-bits.
+    fn three_images() -> [GcrDisk; 3] {
+        let mut img = gcr::format_d64(b"T", *b"AB");
+        for (i, b) in img[..21 * 256].iter_mut().enumerate() {
+            *b = (i * 11 + i / 256) as u8;
+        }
+        let d = GcrDisk::from_d64(&img).unwrap();
+        let bits = d.tracks[0].iter().flat_map(|b| (0..8).rev().map(move |k| b >> k & 1));
+        let pulses = bits.enumerate().filter(|b| b.1 != 0).map(|(i, _)| ((i as u64 * p64::TURN as u64 / (7692 * 8)) as u32, u32::MAX)).collect();
+        let g = GcrDisk::from_image(&gcr::tests::g64(&d, 2)).unwrap();
+        let p = GcrDisk::from_image(&p64::tests::p64(&[(2, pulses)])).unwrap();
+        [d, g, p]
+    }
+
+    fn reads(disk: GcrDisk) -> Drive1541 {
+        let mut d = Drive1541::new(&[0xea; 0x4000], 0).unwrap();
+        d.insert(disk);
+        let m = &mut d.bus.m;
+        m.set_half_track(2);
+        m.set_speed_zone(3);
+        m.byte_ready_active = BRA_MOTOR_ON | BRA_BYTE_READY;
+        d
+    }
+
+    /// The bytes that come under the head in `cycles` cycles from `clk` on.
+    fn under_the_head(m: &mut Mech, clk: &mut u64, cycles: u64) -> Vec<u8> {
+        let mut out = vec![];
+        for _ in 0..cycles {
+            *clk += 1;
+            m.rotate(*clk);
+            if std::mem::take(&mut m.byte_ready_edge) {
+                out.push(m.gcr_read);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_head_reads_the_same_blocks_from_all_three_kinds_of_image() {
+        let track = three_images()[0].tracks[0].repeat(2);
+        // what follows each sync: header, data, header ...
+        let blocks: Vec<&[u8]> = (0..7692)
+            .filter(|&i| track[i..].starts_with(&[0xff; 5]))
+            .map(|i| &track[i + 5..][..if track[i + 5] == 0x52 { 10 } else { 325 }])
+            .collect();
+        assert_eq!(blocks.len(), 42);
+        for disk in three_images() {
+            let kind = disk.kind;
+            let mut d = reads(disk);
+            assert_eq!(d.bus.m.complicated, kind != Kind::D64);
+            let raw = under_the_head(&mut d.bus.m, &mut 0, 450_000);
+            for (i, b) in blocks.iter().enumerate() {
+                assert!(raw.windows(b.len()).any(|w| w == *b), "{kind:?}: block {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_weak_pulse_is_not_read() {
+        let [_, _, mut p] = three_images();
+        for pulse in &mut p.pulses[0] {
+            pulse.1 = 0x8000_0000;
+        }
+        let got = under_the_head(&mut reads(p).bus.m, &mut 0, 200_000);
+        let [_, _, empty] = three_images().map(|mut d| {
+            d.pulses.iter_mut().for_each(Vec::clear);
+            d
+        });
+        assert_eq!(got, under_the_head(&mut reads(empty).bus.m, &mut 0, 200_000), "as from an empty track");
+    }
+
+    #[test]
+    fn what_the_head_writes_it_reads_again() {
+        for disk in three_images() {
+            let kind = disk.kind;
+            let mut d = reads(disk);
+            let (m, mut clk) = (&mut d.bus.m, 0);
+            under_the_head(m, &mut clk, 1000);
+            m.read_write_mode = 0;
+            m.gcr_write_value = 0x55;
+            under_the_head(m, &mut clk, 210_000);
+            m.read_write_mode = 0x20;
+            under_the_head(m, &mut clk, 100);
+            let got = under_the_head(m, &mut clk, 150_000);
+            assert!(got.len() > 5000, "{kind:?}: {} bytes", got.len());
+            let other = got.iter().filter(|b| !matches!(b, 0x55 | 0xaa)).count();
+            assert!(other <= 2, "{kind:?}: {other} other bytes, where the writing began and ended");
+        }
+    }
+
+    #[test]
+    fn a_plain_disk_after_a_g64_is_read_the_simple_way_again() {
+        let [d64, g64, _] = three_images();
+        let mut d = reads(g64);
+        assert!(d.bus.m.complicated);
+        d.insert(d64);
+        assert!(!d.bus.m.complicated);
     }
 }

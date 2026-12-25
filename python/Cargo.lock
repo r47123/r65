@@ -103,11 +103,11 @@ dependencies = [
 
 [[package]]
 name = "r65"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "r65py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pyo3",
  "r65",

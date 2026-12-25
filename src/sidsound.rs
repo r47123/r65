@@ -945,7 +945,12 @@ impl Resampler {
     /// As VICE asks for it: `set_sampling_parameters(985248, SAMPLE_RESAMPLE, rate,
     /// rate * 90 / 200.0, 0.97)`.
     pub fn new(model: Model, rate: u32) -> Resampler {
-        let clock_freq = 985_248.0f64;
+        Resampler::with_clock(model, rate, 985_248)
+    }
+
+    /// `new` for a SID that runs at another clock (NTSC: 1,022,730 Hz).
+    pub fn with_clock(model: Model, rate: u32, clock_hz: u32) -> Resampler {
+        let clock_freq = clock_hz as f64;
         let sample_freq = rate as f64;
         let pass_freq = rate as f64 * 90.0 / 200.0;
         let filter_scale = 97.0 / 100.0;

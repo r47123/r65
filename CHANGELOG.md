@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.0
+
+More machines, the expansion port, copy-protected disks, and a search through a program's
+states. VICE's own test bench (its 1,405 tests for the C64, run by hand): 1,275 pass, 94
+fail, and VICE's published results list all 94 as failed for x64sc too; 34 have no
+reference picture, 2 were not run. Behaviour changes are marked **changed**.
+
+The explorer (new):
+- `explore DESCRIPTION` runs a program's own code for every input in every state it can
+  reach: can the goal be reached, the shortest way, and the states from which it can't be
+  reached any more. In 64 KB of flat memory or on the whole C64. It names a byte that
+  matters and was left out of the description. `r65::explore` is the same as a library,
+  `examples/explore/` a demo puzzle.
+
+Machines and hardware (each modelled on VICE's):
+- `--old-vic` (6569), `--ntsc` (8562, with `--old-vic` the 6567R8), `--ntsc-old` (6567R56A).
+- `--reu KB`: a RAM expansion unit, 128 KB to 16 MB.
+- `--cart FILE.crt`: 8K, 16K, ultimax, Action Replay, Atomic Power, Retro and Nordic
+  Replay, EasyFlash, Super Games, Pagefox. No freeze buttons; flash writes are not saved.
+- `--expansion`: georam, dqbb, ramcart, isepic, plus60k.
+- `--disk` takes .g64 and .p64 images; .p64 is read only.
+- `--disk-out` says so when a written track has no room in the image.
+- The CIAs' serial port sends, with its interrupt. The light pen line.
+
+Emulation:
+- **changed:** the collision interrupt comes in the cycle of the pixel (before: at the next
+  read or the line's end).
+- Interrupts that arrive while the VIC holds the CPU are taken as in VICE.
+- Collisions cost 5 to 15 % of the speed instead of a factor of 3.5. A run without
+  them is about 10 % slower than in 0.2.
+
+c64run:
+- Input that waits: `@"PRESS FIRE" joy2 fire`, `@label:3 joy2 left`, `@read:$dc00:50 ...`,
+  `+5 joy2 -`; `poke` in scripts; several `--input`; `--input-log`.
+- `--watch ADDR[:COUNT]`: every write, with its cycle and instruction. `--poke`,
+  `--dropped`, `--text-every`, `--peek-every`; ranges `N:FROM-TO`.
+- The text of split screens; `A & B` in one frame, `{$51}` screen codes.
+- Addresses are written the same way in every option, labels included.
+- **changed:** a LOAD from disk that fails no longer ends the run at once: picture, text
+  and RAM show why, and the exit code is 1.
+
+Library:
+- `Mpu::call` (one routine, with its cycles), `run_for`, `run_to_next`, `log_writes`.
+- `save_state`, `load_state`, `state_hash`, `state_diff`; `r65::input::Script`;
+  `r65::screen`.
+- `set_video`, `set_old_vic`, `set_reu`, `set_cart`.
+
+Tools:
+- `vice-compare.sh --input` and `--poke` give VICE the same input at the same instruction
+  (`vice-input.py`). `vice-diff.py` compares the picture too. `frame-diff.py`: the first
+  frame at which two series of pictures part.
+
 ## 0.2.0
 
 Fixes and tools from a round of real-world use: games, demos, music, a library bot, disk

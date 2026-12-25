@@ -1,0 +1,13 @@
+# The same puzzle, played with the joystick on the whole C64.
+program corridors.prg
+labels  corridors.txt
+machine c64
+start   main_loop:10
+step    to main_loop
+input   up:    joy2 up / joy2 -
+input   down:  joy2 down / joy2 -
+input   left:  joy2 left / joy2 -
+input   right: joy2 right / joy2 -
+state   pos have map:63
+ignore  moves
+goal    won = 1

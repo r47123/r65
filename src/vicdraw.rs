@@ -1,6 +1,8 @@
 //! The VIC-II's picture, cycle by cycle: a port of the draw pipeline of VICE 3.10's x64sc
 //! (`src/viciisc/vicii-draw-cycle.c`, GPL-2.0-or-later, by Daniel Kahlin and the VICE team)
-//! for the 8565, VICE's default chip (no colour latency, the grey dot).
+//! for the 8565, VICE's default chip (no colour latency, the grey dot), and the older 6569
+//! (`old`: colours one pixel later, no grey dot, the modes of $D011 and $D01C switch at
+//! other pixels).
 //!
 //! The machine (`crate::c64`) records per raster line what the pipeline needs: the
 //! registers at the line's start, every register write with its cycle, the 40 graphics
@@ -17,8 +19,12 @@
 //!
 //! Modified: translated from C/C++ to Rust and adapted to r65's machine model, December 2026.
 
+use crate::c64::Video;
+
+/// The cycles of the longest line (NTSC).
+const MAX_CYCLES: usize = 65;
 /// Most register writes one line can have: one per cycle.
-pub(crate) const MAX_WRITES: usize = 63;
+pub(crate) const MAX_WRITES: usize = MAX_CYCLES;
 
 /// The VIC's border flip-flops: vertical (and the one it is set from at the left edge), main,
 /// and the state the border unit draws with (the main flip-flop of the cycle before).
@@ -29,6 +35,10 @@ pub(crate) struct Border {
     pub main: bool,
     pub state: bool,
 }
+
+crate::state::walk_fields!(Border {
+    vb, svb, main, state,
+});
 
 impl Border {
     pub const CLOSED: Border = Border { vb: true, svb: true, main: true, state: true };
@@ -69,13 +79,13 @@ impl Border {
         }
     }
 
-    /// The flip-flops after all 63 cycles of `line` (the next line starts with them).
-    pub fn after_line(line: u16, rec: &LineRec) -> Border {
+    /// The flip-flops after all `cycles` of `line` (the next line starts with them).
+    pub fn after_line(line: u16, rec: &LineRec, cycles: usize) -> Border {
         let mut b = rec.border;
         let (mut r11, mut r16) = (rec.regs[0x11], rec.regs[0x16]);
         let mut w = 0;
         let writes = &rec.writes[..rec.nw as usize];
-        for k in 0..63 {
+        for k in 0..cycles {
             while w < writes.len() && (writes[w].0 as usize) < k {
                 match writes[w].1 {
                     0x11 => r11 = writes[w].2,
@@ -103,6 +113,8 @@ pub(crate) struct LineRec {
     /// The matrix buffer (codes and colour nibbles) as the line ended.
     pub codes: [u8; 40],
     pub colors: [u8; 40],
+    /// Where a badline fetched its first character (bank included) plus $10000; 0 on other lines.
+    pub matrix: u32,
     /// The 40 g-accesses (cycles 15-54) and which of them were made in idle state.
     pub gfx: [u8; 40],
     pub idle: u64,
@@ -123,6 +135,7 @@ pub(crate) const EMPTY_LINE: LineRec = LineRec {
     nw: 0,
     codes: [0; 40],
     colors: [0; 40],
+    matrix: 0,
     gfx: [0; 40],
     idle: 0,
     border: Border::CLOSED,
@@ -132,7 +145,40 @@ pub(crate) const EMPTY_LINE: LineRec = LineRec {
     spr_on_next: 0,
 };
 
+impl Default for LineRec {
+    fn default() -> Self {
+        EMPTY_LINE
+    }
+}
+
+impl crate::state::Walk for LineRec {
+    fn walk(&mut self, w: &mut crate::state::Walker) {
+        let Self { regs, writes, nw, codes, colors, matrix, gfx, idle, border, spr_on, spr, spr_next, spr_on_next } = self;
+        w.field("nw", nw);
+        match writes.get_mut(..*nw as usize) {
+            Some(used) => w.field("writes", used), // what lies behind them is never looked at
+            None => w.fail("too many register writes"),
+        }
+        w.field("regs", regs);
+        w.field("codes", codes);
+        w.field("colors", colors);
+        w.field("matrix", matrix);
+        w.field("gfx", gfx);
+        w.field("idle", idle);
+        w.field("border", border);
+        w.field("spr_on", spr_on);
+        w.field("spr", spr);
+        w.field("spr_next", spr_next);
+        w.field("spr_on_next", spr_on_next);
+    }
+}
+
 impl LineRec {
+    /// The address of the first character this line fetched for a row, if it did.
+    pub fn matrix_at(&self) -> Option<u16> {
+        (self.matrix != 0).then_some(self.matrix as u16)
+    }
+
     /// Note a register write in line cycle `k` (kept to one per cycle).
     pub fn write(&mut self, k: u64, reg: u8, v: u8) {
         let n = self.nw as usize;
@@ -172,7 +218,7 @@ const COLORS: [u8; 32] = [
     COL_NONE, COL_NONE, COL_NONE, COL_NONE,
 ];
 
-/// What the draw of a cycle knows about the cycle before it (VICE's cycle table, PAL).
+/// What the draw of a cycle knows about the cycle before it (VICE's cycle tables).
 #[derive(Clone, Copy)]
 struct Flags {
     xpos: u16,
@@ -183,39 +229,60 @@ struct Flags {
     spr_disp: bool,
 }
 
-const fn flags_of(k: usize) -> Flags {
+/// The VIC's X coordinate of the first pixel of cycle `k`.
+pub(crate) const fn xpos(k: usize, v: Video) -> u16 {
     let c = k + 1; // the chip's cycle
-    let xpos = if c <= 13 { 0x190 + 8 * (c - 1) } else { 8 * (c - 14) };
-    // sprite n: pointer in cycle 57 + 2n (0-based, wrapping at 63), data in the next one
+    (match v {
+        Video::Pal if c <= 13 => 0x190 + 8 * (c - 1),
+        _ if c <= 13 => 0x198 + 8 * (c - 1),
+        Video::Ntsc if c >= 63 => 8 * (c - 15), // the counter stands still for a cycle
+        _ => 8 * (c - 14),
+    }) as u16
+}
+
+const fn flags_of(k: usize, v: Video) -> Flags {
+    let len = v.cycles_per_line() as usize;
+    let xpos = xpos(k, v);
+    // sprite n: pointer in cycle `sprite_fetch` + 2n (wrapping at the line's end), data in
+    // the next one
     let mut ptr = 0;
     let mut dma = 0;
     let mut n = 0;
     while n < 8 {
-        let p = (57 + 2 * n) % 63;
+        let p = (v.sprite_fetch() as usize + 2 * n) % len;
         if k == p {
             ptr = n as u8 + 1;
         }
-        if k == (p + 1) % 63 {
+        if k == (p + 1) % len {
             dma = n as u8 + 1;
         }
         n += 1;
     }
-    Flags { xpos: xpos as u16, visible: k >= 14 && k <= 53, ptr, dma, spr_disp: k == 57 }
+    Flags { xpos, visible: k >= 14 && k <= 53, ptr, dma, spr_disp: k == v.display_check() as usize }
 }
 
-const FLAGS: [Flags; 63] = {
-    let mut t = [Flags { xpos: 0, visible: false, ptr: 0, dma: 0, spr_disp: false }; 63];
-    let mut k = 0;
-    while k < 63 {
-        t[k] = flags_of(k);
+/// `flags_of` the cycle before `k`, for each `k` of a line.
+const fn flags_before(v: Video) -> [Flags; MAX_CYCLES] {
+    let len = v.cycles_per_line() as usize;
+    let mut t = [flags_of(len - 1, v); MAX_CYCLES];
+    let mut k = 1;
+    while k < len {
+        t[k] = flags_of(k - 1, v);
         k += 1;
     }
     t
-};
+}
+
+/// By `Video`.
+static FLAGS: [[Flags; MAX_CYCLES]; 3] =
+    [flags_before(Video::Pal), flags_before(Video::OldNtsc), flags_before(Video::Ntsc)];
 
 /// The draw pipeline's state (VICE's statics in vicii-draw-cycle.c).
 #[derive(Clone)]
 pub(crate) struct Draw {
+    /// An older chip (VICE's `color_latency`): 6569, 6567.
+    old: bool,
+    video: Video,
     regs: [u8; 0x2f],
     border: Border,
     // graphics pipe
@@ -260,14 +327,30 @@ pub(crate) struct Draw {
     /// Collisions found on the line being drawn, and by the draw of each of its cycles.
     pub ss: u8,
     pub sb: u8,
-    ss_at: [u8; 63],
-    sb_at: [u8; 63],
+    ss_at: [u8; MAX_CYCLES],
+    sb_at: [u8; MAX_CYCLES],
+}
+
+crate::state::walk_fields!(Draw {
+    old, video, regs, border, gbuf_pipe0, cbuf_pipe0, vbuf_pipe0, gbuf_pipe1, cbuf_pipe1, vbuf_pipe1, xscroll_pipe,
+    vmode11_pipe, vmode16_pipe, vmode16_pipe2, gbuf, gbuf_mc_flop, gbuf_pixel, cbuf, vbuf, dmli, sprite_x_pipe,
+    sprite_pri, sprite_mc, sprite_expx, sprite_pending, sprite_active, sprite_halt, sbuf, sbuf_pixel,
+    sbuf_expx_flops, sbuf_mc_flops, render, pri, pixel, cregs, last_color_reg, last_color_value, written_reg,
+    written_value, ss, sb, ss_at, sb_at,
+});
+
+impl Default for Draw {
+    fn default() -> Self {
+        Draw::new(&EMPTY_LINE, false, Video::Pal)
+    }
 }
 
 impl Draw {
     /// A pipeline that starts with the line `rec` (its colours, displayed sprites, modes).
-    pub fn new(rec: &LineRec) -> Self {
+    pub fn new(rec: &LineRec, old: bool, video: Video) -> Self {
         let mut d = Draw {
+            old,
+            video,
             regs: rec.regs,
             border: rec.border,
             gbuf_pipe0: 0,
@@ -307,8 +390,8 @@ impl Draw {
             written_value: 0,
             ss: 0,
             sb: 0,
-            ss_at: [0; 63],
-            sb_at: [0; 63],
+            ss_at: [0; MAX_CYCLES],
+            sb_at: [0; MAX_CYCLES],
         };
         d.restart(rec);
         d
@@ -352,14 +435,14 @@ impl Draw {
         self.border = rec.border;
         let writes = &rec.writes[..rec.nw as usize];
         let mut w = 0;
-        for k in 0..63 {
+        let flags = &FLAGS[self.video as usize];
+        for (k, &f) in flags[..self.video.cycles_per_line() as usize].iter().enumerate() {
             while w < writes.len() && (writes[w].0 as usize) < k {
                 self.store(writes[w].1, writes[w].2);
                 w += 1;
             }
             let (r11, r16) = (self.regs[0x11], self.regs[0x16]);
             self.border.edges(k, line, r11, r16);
-            let f = FLAGS[(k + 62) % 63];
             self.graphics8(f, k, rec);
             self.ss = 0;
             self.sb = 0;
@@ -379,11 +462,179 @@ impl Draw {
         (self.ss, self.sb) = (ss, sb);
     }
 
+    /// The collisions of raster line `line` only: `ss`, `sb` and those per cycle become what
+    /// [`line`](Self::line) finds, but no colours are worked out, and nothing at all is
+    /// drawn where no sprite is. (A pipeline is used for the one or the other.)
+    pub fn collide(&mut self, line: u16, rec: &LineRec) {
+        (self.ss, self.sb) = (0, 0);
+        (self.ss_at, self.sb_at) = ([0; MAX_CYCLES], [0; MAX_CYCLES]);
+        self.regs = rec.regs;
+        self.border = rec.border;
+        let writes = &rec.writes[..rec.nw as usize];
+        let mut w = 0;
+        let no_sprite = self.no_sprite(rec.spr_on_next);
+        if no_sprite {
+            self.sprites_take_mc(); // a write in the last cycle of the line before
+        }
+        // with the modes and the vertical border at rest all through the line, the
+        // foreground pixels follow from the fetched bytes
+        let plain = no_sprite
+            || !(matches!(line, 0x33 | 0x37 | 0xf7 | 0xfb)
+                || rec.border.vb != rec.border.svb
+                || writes.iter().any(|w| matches!(w.1, 0x11 | 0x16)));
+        let foreground = if plain && !no_sprite && !rec.border.vb { self.foreground(rec) } else { [0; MAX_CYCLES] };
+        let len = self.video.cycles_per_line() as usize;
+        let flags = &FLAGS[self.video as usize];
+        for k in if no_sprite { len - 1..len } else { 0..len } {
+            let mut moved = k == 0 || no_sprite; // the X registers, since the pipeline took them
+            while w < writes.len() && (writes[w].0 as usize) < k {
+                self.regs[writes[w].1 as usize] = writes[w].2;
+                moved = true;
+                if no_sprite && writes[w].1 == 0x1c {
+                    self.sprites_take_mc(); // on the 6569 a change and one back leave a trace
+                }
+                w += 1;
+            }
+            if no_sprite {
+                continue;
+            }
+            let f = flags[k];
+            if !plain {
+                let (r11, r16) = (self.regs[0x11], self.regs[0x16]);
+                self.border.edges(k, line, r11, r16);
+                self.graphics8(f, k, rec);
+                self.border.rows(k, line, r11);
+            }
+            if self.sprite_active == 0 && !f.spr_disp && !self.may_start(f.xpos) {
+                self.sprites_rest(f, rec, moved);
+                continue;
+            }
+            if plain {
+                self.pri = std::array::from_fn(|i| foreground[k] >> (7 - i) & 1);
+            }
+            (self.ss, self.sb) = (0, 0);
+            self.sprites8(f, rec);
+            (self.ss_at[k], self.sb_at[k]) = (self.ss, self.sb);
+        }
+        if no_sprite {
+            // as a line's cycles leave them: the data of this line's fetches, sprite 2's just
+            // begun (on the longest line: over)
+            for n in 0..8 {
+                self.sbuf[n] = self.loaded(n, rec);
+            }
+            self.sprite_halt = if self.video.late_sprites() == 2 { 1 << 2 } else { 0 };
+            self.sprites_take_registers();
+            self.sprite_x_pipe = sprite_xs(&self.regs);
+        }
+        if plain {
+            // the graphics pipe has run empty in the right border
+            (self.gbuf, self.gbuf_pixel, self.gbuf_pipe0, self.gbuf_pipe1, self.dmli) = (0, 0, 0, 0, 0);
+            self.vmode11_pipe = (self.regs[0x11] & 0x60) >> 2;
+            self.vmode16_pipe = (self.regs[0x16] & 0x10) >> 2;
+            self.vmode16_pipe2 = self.vmode16_pipe;
+        }
+        while w < writes.len() {
+            self.regs[writes[w].1 as usize] = writes[w].2;
+            w += 1;
+        }
+        self.ss = self.ss_at.iter().fold(0, |m, b| m | b);
+        self.sb = self.sb_at.iter().fold(0, |m, b| m | b);
+    }
+
+    /// Can no sprite show up on a line that this pipeline draws next, if it switches the
+    /// sprites `on_next` on at its end?
+    pub fn no_sprite(&self, on_next: u8) -> bool {
+        self.sprite_active | self.sprite_pending | on_next == 0
+    }
+
+    /// Does a sprite that waits begin in the 8 pixels from `xpos` on?
+    #[inline]
+    fn may_start(&self, xpos: u16) -> bool {
+        let mut waiting = self.sprite_pending;
+        while waiting != 0 {
+            if self.sprite_x_pipe[waiting.trailing_zeros() as usize] & 0x1f8 == xpos & 0x1f8 {
+                return true;
+            }
+            waiting &= waiting - 1;
+        }
+        false
+    }
+
+    /// What sprite `s` gets on the line `rec`: fetched on it, or on the line before.
+    #[inline]
+    fn loaded(&self, s: usize, rec: &LineRec) -> u32 {
+        sprite_bits(if s < self.video.late_sprites() { &rec.spr_next[s] } else { &rec.spr[s] })
+    }
+
+    /// `sprites8` of a cycle in which no sprite is drawn or begins.
+    #[inline]
+    fn sprites_rest(&mut self, f: Flags, rec: &LineRec, moved: bool) {
+        if f.ptr != 0 {
+            self.sprite_halt |= 1 << (f.ptr - 1);
+        }
+        if f.dma != 0 {
+            let s = (f.dma - 1) as usize;
+            self.sbuf[s] = self.loaded(s, rec);
+            self.sprite_halt &= !(1 << s);
+        }
+        if moved {
+            self.sprites_take_registers();
+            self.sprite_x_pipe = sprite_xs(&self.regs);
+        }
+    }
+
+    /// The sprites' modes for the pixels from the 7th of a cycle on.
+    #[inline]
+    fn sprites_take_registers(&mut self) {
+        self.sprites_take_mc();
+        self.sprite_pri = self.regs[0x1b];
+        self.sprite_expx = self.regs[0x1d];
+    }
+
+    #[inline]
+    fn sprites_take_mc(&mut self) {
+        let mc = self.regs[0x1c];
+        let toggled = mc ^ self.sprite_mc;
+        if self.old {
+            self.sbuf_mc_flops &= !toggled;
+        } else {
+            self.sbuf_mc_flops ^= toggled & !self.sbuf_expx_flops;
+        }
+        self.sprite_mc = mc;
+    }
+
+    /// The foreground pixels (those a sprite collides with) of each cycle, the leftmost in
+    /// bit 7, of a line whose modes stay as they are and whose vertical border is open.
+    fn foreground(&self, rec: &LineRec) -> [u8; MAX_CYCLES] {
+        let (r11, r16) = (rec.regs[0x11], rec.regs[0x16]);
+        let (bitmap, multi, x) = (r11 & 0x20 != 0, r16 & 0x10 != 0, (r16 & 7) as u32);
+        let mut out = [0; MAX_CYCLES];
+        let mut n = 0;
+        for (col, &bits) in rec.gfx.iter().enumerate() {
+            let color = if rec.idle & (1 << col) != 0 {
+                0
+            } else {
+                n += 1;
+                rec.colors[n - 1]
+            };
+            // of a multicolour pair the upper bit counts, for both its pixels
+            let g = if multi && (bitmap || color & 8 != 0) { bits & 0xaa | (bits & 0xaa) >> 1 } else { bits };
+            // fetched in cycle 15 + col, on the screen two cycles later
+            out[col + 17] |= g >> x;
+            out[col + 18] |= ((g as u16) << (8 - x)) as u8;
+        }
+        out
+    }
+
     /// The collisions (sprite-sprite, sprite-background) found by the draws of cycles
-    /// `from..to` of the line drawn last.
-    pub fn found(&self, from: usize, to: usize) -> (u8, u8) {
-        let to = to.min(63);
-        let or = |at: &[u8; 63]| at.get(from..to).map_or(0, |a| a.iter().fold(0, |m, &b| m | b));
+    /// `from..to` of the line drawn last: the bits, and the cycle with the first.
+    pub fn found(&self, from: usize, to: usize) -> ((u8, usize), (u8, usize)) {
+        let to = to.min(MAX_CYCLES);
+        let or = |at: &[u8; MAX_CYCLES]| {
+            let part = at.get(from..to).unwrap_or(&[]);
+            let first = part.iter().position(|&b| b != 0).unwrap_or(0);
+            (part.iter().fold(0, |m, &b| m | b), from + first)
+        };
         (or(&self.ss_at), or(&self.sb_at))
     }
 
@@ -435,15 +686,22 @@ impl Draw {
             self.graphics(i);
         }
         self.vmode16_pipe = (self.regs[0x16] & 0x10) >> 2;
+        let r11 = (self.regs[0x11] & 0x60) >> 2;
+        if self.old {
+            self.vmode11_pipe |= r11; // the 6569 switches a mode on here, off two pixels later
+        }
         self.graphics(4);
         self.graphics(5);
+        if self.old {
+            self.vmode11_pipe = r11;
+        }
         self.graphics(6);
         if self.vmode16_pipe != 0 && self.vmode16_pipe2 == 0 {
             self.gbuf_mc_flop = false;
         }
         self.vmode16_pipe2 = self.vmode16_pipe;
         self.graphics(7);
-        self.vmode11_pipe = (self.regs[0x11] & 0x60) >> 2;
+        self.vmode11_pipe = r11;
 
         self.vbuf_pipe1 = self.vbuf_pipe0;
         self.cbuf_pipe1 = self.cbuf_pipe0;
@@ -494,11 +752,11 @@ impl Draw {
         }
         let mut top = None;
         let mut mask = 0u8;
-        for s in (0..8).rev() {
+        let mut left = self.sprite_active;
+        while left != 0 {
+            let s = 7 - left.leading_zeros() as usize; // from 7 down: the last one is on top
             let m = 1 << s;
-            if self.sprite_active & m == 0 {
-                continue;
-            }
+            left &= !m;
             if self.sbuf[s] == 0 && self.sbuf_pixel[s] == 0 {
                 self.sprite_active &= !m;
                 continue;
@@ -569,20 +827,23 @@ impl Draw {
         }
         if f.dma != 0 {
             let s = (f.dma - 1) as usize;
-            let d = if s < 2 { rec.spr_next[s] } else { rec.spr[s] };
-            self.sbuf[s] = (d[0] as u32) << 16 | (d[1] as u32) << 8 | d[2] as u32;
+            self.sbuf[s] = self.loaded(s, rec);
         }
         self.trigger(x + 4, candidates);
         self.sprites(4);
         self.trigger(x + 5, candidates);
         self.sprites(5);
-        let mc = self.regs[0x1c];
-        self.sbuf_mc_flops ^= (mc ^ self.sprite_mc) & !self.sbuf_expx_flops;
-        self.sprite_mc = mc;
-        self.sprite_pri = self.regs[0x1b];
-        self.sprite_expx = self.regs[0x1d];
+        if self.old {
+            self.sprite_pri = self.regs[0x1b];
+            self.sprite_expx = self.regs[0x1d];
+        } else {
+            self.sprites_take_registers();
+        }
         self.trigger(x + 6, candidates);
         self.sprites(6);
+        if self.old {
+            self.sprites_take_mc();
+        }
         self.sprite_halt &= !dma2;
         self.trigger(x + 7, candidates);
         self.sprites(7);
@@ -610,9 +871,26 @@ impl Draw {
         }
     }
 
-    fn colors8(&mut self, k: usize, out: Option<&mut [u8]>) {
+    fn colors8(&mut self, k: usize, mut out: Option<&mut [u8]>) {
         if self.last_color_reg != 0xff {
             self.cregs[self.last_color_reg as usize] = self.last_color_value;
+        }
+        if self.old {
+            // the 6569 looks a colour up seven pixels later: the first pixel shown was
+            // looked up by the draw before
+            for i in 0..8 {
+                let next = (i + 1) & 7;
+                self.pixel[next] = self.cregs[self.pixel[next] as usize];
+                if let Some(out) = &mut out
+                    && (14..62).contains(&k)
+                {
+                    out[(k - 14) * 8 + i] = self.pixel[i];
+                }
+                self.pixel[i] = self.render[i];
+            }
+            self.last_color_reg = std::mem::replace(&mut self.written_reg, 0xff);
+            self.last_color_value = self.written_value;
+            return;
         }
         for i in 0..8 {
             // the 8565's grey dot: the first pixel after a colour register write
@@ -633,6 +911,11 @@ impl Draw {
     }
 }
 
+/// The 24 pixels of a sprite's line.
+fn sprite_bits(d: &[u8; 3]) -> u32 {
+    (d[0] as u32) << 16 | (d[1] as u32) << 8 | d[2] as u32
+}
+
 fn sprite_xs(r: &[u8; 0x2f]) -> [u16; 8] {
     std::array::from_fn(|s| r[2 * s] as u16 | ((r[0x10] >> s) as u16 & 1) << 8)
 }
@@ -643,12 +926,129 @@ mod tests {
 
     #[test]
     fn the_cycle_table_is_vices() {
-        assert_eq!((FLAGS[0].xpos, FLAGS[12].xpos, FLAGS[13].xpos, FLAGS[62].xpos), (0x190, 0x1f0, 0, 0x188));
-        assert!(!FLAGS[13].visible && FLAGS[14].visible && FLAGS[53].visible && !FLAGS[54].visible);
+        let f = |k| flags_of(k, Video::Pal);
+        assert_eq!((f(0).xpos, f(12).xpos, f(13).xpos, f(62).xpos), (0x190, 0x1f0, 0, 0x188));
+        assert!(!f(13).visible && f(14).visible && f(53).visible && !f(54).visible);
         // sprite 0: pointer in the chip's cycle 58, data in 59; sprite 3: cycles 1 and 2
-        assert_eq!((FLAGS[57].ptr, FLAGS[58].dma, FLAGS[0].ptr, FLAGS[1].dma), (1, 1, 4, 4));
-        assert_eq!((FLAGS[61].ptr, FLAGS[62].dma, FLAGS[8].ptr, FLAGS[9].dma), (3, 3, 8, 8));
-        assert!(FLAGS[57].spr_disp);
+        assert_eq!((f(57).ptr, f(58).dma, f(0).ptr, f(1).dma), (1, 1, 4, 4));
+        assert_eq!((f(61).ptr, f(62).dma, f(8).ptr, f(9).dma), (3, 3, 8, 8));
+        assert!(f(57).spr_disp);
+    }
+
+    #[test]
+    fn the_ntsc_cycle_tables_are_vices() {
+        let f = |k| flags_of(k, Video::Ntsc);
+        assert_eq!((f(0).xpos, f(12).xpos, f(13).xpos), (0x198, 0x1f8, 0));
+        assert_eq!((f(61).xpos, f(62).xpos, f(63).xpos, f(64).xpos), (0x180, 0x180, 0x188, 0x190));
+        assert_eq!((f(58).ptr, f(59).dma, f(64).ptr, f(0).dma, f(7).ptr, f(8).dma), (1, 1, 4, 4, 8, 8));
+        assert!(f(58).spr_disp && !f(57).spr_disp);
+        let f = |k| flags_of(k, Video::OldNtsc);
+        assert_eq!((f(0).xpos, f(13).xpos, f(62).xpos, f(63).xpos), (0x198, 0, 0x188, 0x190));
+        assert_eq!((f(58).ptr, f(63).dma, f(0).ptr, f(1).dma, f(8).ptr, f(9).dma), (1, 3, 4, 4, 8, 8));
+        assert!(f(57).spr_disp && !f(58).spr_disp);
+        // the draws look one cycle back
+        for (v, t) in [Video::Pal, Video::OldNtsc, Video::Ntsc].iter().zip(&FLAGS) {
+            let n = v.cycles_per_line() as usize;
+            assert_eq!((t[0].xpos, t[n - 1].xpos), (flags_of(n - 1, *v).xpos, flags_of(n - 2, *v).xpos));
+        }
+    }
+
+    /// Numbers from a seed (xorshift).
+    struct Rand(u64);
+
+    impl Rand {
+        fn to(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+    }
+
+    /// Lines as they follow each other, most of them like a game's, some with writes in
+    /// the middle, open borders, idle fetches, sprites in the borders.
+    fn random_line(r: &mut Rand, before: &LineRec, line: u16, len: u64) -> LineRec {
+        let mut rec = *before;
+        rec.nw = 0;
+        for &(_, reg, v) in &before.writes[..before.nw as usize] {
+            rec.regs[reg as usize] = v;
+        }
+        rec.border = Border::after_line(line.wrapping_sub(1), before, len as usize);
+        rec.spr_on = before.spr_on_next;
+        if r.to(6) == 0 {
+            rec.regs[r.to(0x2f) as usize] = r.to(256) as u8;
+        }
+        if r.to(40) == 0 {
+            rec.regs[0x11] = 0x18 | r.to(8) as u8 | (r.to(4) as u8) << 5;
+            rec.regs[0x16] = r.to(32) as u8;
+        }
+        if r.to(30) == 0 {
+            rec.border = [Border::CLOSED, Border { vb: false, svb: false, main: true, state: true }][r.to(2) as usize];
+        }
+        if r.to(5) == 0 {
+            let mut k = r.to(20);
+            while k < len {
+                let reg = match r.to(4) {
+                    0 => 0x11 + 5 * r.to(2),
+                    1 => 0x1b + r.to(3),
+                    _ => r.to(0x2f),
+                };
+                rec.write(k, reg as u8, r.to(256) as u8);
+                k += 1 + r.to(20);
+            }
+        }
+        for i in 0..40 {
+            if r.to(3) == 0 {
+                rec.gfx[i] = r.to(256) as u8;
+                rec.colors[i] = r.to(16) as u8;
+            }
+        }
+        rec.idle = if r.to(4) == 0 { r.to(1 << 40) } else { 0 };
+        for n in 0..8 {
+            rec.spr[n] = before.spr_next[n];
+            rec.spr_next[n] = std::array::from_fn(|_| if r.to(3) == 0 { 0 } else { r.to(256) as u8 });
+        }
+        rec.spr_on_next = match r.to(8) {
+            0 => r.to(256) as u8,
+            1 | 2 => 0,
+            _ => rec.spr_on,
+        };
+        rec
+    }
+
+    #[test]
+    fn collisions_alone_are_those_of_the_picture() {
+        let (mut found, mut none) = ([0u32; 2], 0u32);
+        for seed in 1..=120 {
+            let old = seed % 60 > 40;
+            let video = [Video::Pal, Video::Ntsc, Video::OldNtsc, Video::Pal][seed as usize / 31];
+            let mut r = Rand(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut rec = EMPTY_LINE;
+            rec.regs = std::array::from_fn(|i| if i < 16 { r.to(256) as u8 } else { 0 });
+            (rec.regs[0x11], rec.regs[0x16]) = (0x1b, 8);
+            let (mut slow, mut fast) = (Draw::new(&rec, old, video), Draw::new(&rec, old, video));
+            for n in 0..2 * 312u16 {
+                let line = n % 312;
+                rec = random_line(&mut r, &rec, line, video.cycles_per_line());
+                none += fast.no_sprite(rec.spr_on_next) as u32;
+                slow.line(line, &rec, None);
+                fast.collide(line, &rec);
+                assert_eq!((slow.ss, slow.sb), (fast.ss, fast.sb), "seed {seed} line {n}");
+                assert_eq!((slow.ss_at, slow.sb_at), (fast.ss_at, fast.sb_at), "seed {seed} line {n}");
+                // and what the next line takes over (the border comes with its record)
+                let sprites = |d: &Draw| {
+                    let bits = (d.sprite_active, d.sprite_pending, d.sprite_halt, d.sbuf_expx_flops, d.sbuf_mc_flops);
+                    (d.regs, bits, d.sprite_mc, d.sprite_pri, d.sprite_expx, d.sprite_x_pipe, d.sbuf)
+                };
+                assert_eq!(sprites(&slow), sprites(&fast), "seed {seed} line {n}");
+                let modes = |d: &Draw| (d.vmode11_pipe, d.vmode16_pipe, d.vmode16_pipe2, d.gbuf, d.gbuf_pipe0, d.gbuf_pipe1);
+                assert_eq!(modes(&slow), modes(&fast), "seed {seed} line {n}");
+                found[0] += (fast.ss != 0) as u32;
+                found[1] += (fast.sb != 0) as u32;
+            }
+        }
+        // it was no test of nothing
+        assert!(found[0] > 1000 && found[1] > 1000 && none > 1000, "{found:?} {none}");
     }
 
     #[test]
@@ -661,7 +1061,7 @@ mod tests {
         for (csel, first, last) in [(8, 32, 351), (0, 39, 342)] {
             rec.regs[0x16] = csel;
             let mut out = [0u8; 384];
-            let mut d = Draw::new(&rec);
+            let mut d = Draw::new(&rec, false, Video::Pal);
             d.line(100, &rec, Some(&mut out));
             d.line(100, &rec, Some(&mut out));
             let inside: Vec<usize> = (0..384).filter(|&p| out[p] == 6).collect();

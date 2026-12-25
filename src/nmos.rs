@@ -582,7 +582,8 @@ impl Mpu {
             }
             // ANE (XAA), unstable like LXA
             0x8b => {
-                self.a = (self.a | 0xee) & self.x & self.fetch(bus);
+                let v = self.fetch(bus);
+                self.a = (self.a | bus.ane_constant()) & self.x & v;
                 self.flags_nz(self.a);
             }
             // SBX (AXS): X = (A AND X) - operand, flags as CMP
@@ -651,7 +652,8 @@ impl Mpu {
     }
 
     /// The uncorrected address is read, then the value stored; on a page crossing the
-    /// value also replaces the address's high byte.
+    /// value also replaces the address's high byte. If that read had to wait the AND is lost
+    /// (`Bus::read_waited`), but not in the address (VICE `SET_ABS_SH_I`).
     #[inline(always)]
     fn store_and_high<B: Bus + ?Sized>(&mut self, bus: &mut B, base: u16, index: u8, reg: u8) {
         let value = reg & ((base >> 8) as u8).wrapping_add(1);
@@ -660,7 +662,7 @@ impl Mpu {
         if (ad ^ base) & 0xff00 != 0 {
             ad = ((value as u16) << 8) | (ad & 0x00ff);
         }
-        self.wr(bus, ad, value);
+        self.wr(bus, ad, if bus.read_waited() { reg } else { value });
     }
 }
 

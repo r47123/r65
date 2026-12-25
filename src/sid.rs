@@ -32,6 +32,8 @@ enum State {
     Release,
 }
 
+crate::state::walk_enum!(State { Attack, DecaySustain, Release });
+
 #[derive(Clone, Debug)]
 pub struct Envelope {
     rate_counter: u16,
@@ -58,6 +60,13 @@ pub struct Envelope {
     /// The level was above zero at some cycle since `Sid::listen` last looked.
     was_up: bool,
 }
+
+crate::state::walk_fields!(Envelope {
+    rate_counter, rate_period, exp_counter, exp_period, counter, env3, env_pipe, exp_pipe, state_pipe,
+    hold_zero, reset_rate, attack, decay, sustain, release, gate, state, next,
+} tools {
+    was_up,
+});
 
 impl Default for Envelope {
     /// Power-on: the counter's odd bits are high, release state with release 0.
@@ -248,6 +257,8 @@ pub enum Model {
     Mos8580,
 }
 
+crate::state::walk_enum!(Model { Mos6581, Mos8580 });
+
 impl Model {
     /// Cycles the test bit takes to fill the noise shift register with ones (start, per bit).
     fn shift_reset(self) -> (i64, i64) {
@@ -298,6 +309,11 @@ pub struct Osc {
     floating_ttl: i64,
     msb_rising: bool,
 }
+
+crate::state::walk_fields!(Osc {
+    acc, freq, pw, shift, shift_pipe, shift_reset, pulse, waveform, test, sync, ring_msb_mask, no_noise,
+    noise_out, no_pulse, out, osc3, tri_saw_pipe, floating_ttl, msb_rising,
+});
 
 impl Default for Osc {
     /// Power-on.
@@ -582,7 +598,17 @@ pub struct Sid {
     /// The seed of the C library's `rand()` the filter noise comes from: VICE's `-seed`
     /// (`C64::with_seed` sets it; 1 by default).
     pub noise_seed: u64,
+    /// Its clock in Hz: PAL's, or NTSC's (`C64Bus::set_video`); a recording is made with it.
+    pub(crate) clock_hz: u32,
 }
+
+crate::state::walk_fields!(Sid {
+    clock_hz, model, regs, env, osc, clock, bus, bus_at, noise_seed,
+} skip {
+    audio,
+} tools {
+    heard,
+});
 
 /// The SID's sound as VICE 3.10 renders it (`crate::sidsound`, reSID 1.0 with the new
 /// 8580 filter): each voice's waveform and envelope DACs, the filter and mixer, the
@@ -716,6 +742,7 @@ impl Sid {
             heard: self.heard,
             audio: None,
             noise_seed: self.noise_seed,
+            clock_hz: self.clock_hz,
         }
     }
 }
@@ -734,6 +761,7 @@ impl Sid {
             heard: [false; 3],
             audio: None,
             noise_seed: 1,
+            clock_hz: 985_248,
         }
     }
 
@@ -931,6 +959,9 @@ impl Sid {
     /// state starts at rest.
     pub fn start_audio(&mut self, rate: u32) {
         let mut a = Audio::with_seed(self.model, rate, self.noise_seed, 0);
+        if self.clock_hz != 985_248 {
+            a.resampler = crate::sidsound::Resampler::with_clock(self.model, a.rate, self.clock_hz);
+        }
         for r in 0x15..=0x18 {
             a.filter.write(r, self.regs[r as usize]);
         }

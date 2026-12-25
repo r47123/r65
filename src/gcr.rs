@@ -2,11 +2,14 @@
 //! VICE's `fsimage_read_dxx_image` lays them out (same gaps, syncs and track skew), so a
 //! drive reading them finds every sector at the same moment as in VICE.
 //!
-//! Derived from VICE 3.10's `gcr.c` and `fsimage-dxx.c` (Andreas Boose, Daniel Sladic, Kajtar
-//! Zsolt; GPL-2.0-or-later, see NOTICE).
-//!
 //! Writes go into the GCR tracks; `writeback` decodes a track's sectors back into the image
 //! (as VICE does when the head leaves a track or the image is detached).
+//!
+//! A .g64 holds the GCR tracks themselves and a .p64 (`crate::p64`) the flux pulses; a drive
+//! reads both, as VICE's does, through its simulation of the read circuit.
+//!
+//! Derived from VICE 3.10's `gcr.c`, `fsimage-dxx.c` and `fsimage-gcr.c` (Andreas Boose, Daniel
+//! Sladic, Kajtar Zsolt; GPL-2.0-or-later, see NOTICE).
 //!
 //! Modified: translated from C/C++ to Rust and adapted to r65's machine model, December 2026.
 
@@ -60,18 +63,37 @@ pub fn geometry(len: usize) -> Option<(usize, bool)> {
     })
 }
 
-#[derive(Clone, Debug)]
+/// What kind of image a disk came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    D64 = 0,
+    G64 = 1,
+    P64 = 2,
+}
+
+crate::state::walk_enum!(Kind { D64, G64, P64 });
+
+#[derive(Clone, Debug, Default)]
 pub struct GcrDisk {
-    /// Index = half-track - 2.
+    pub kind: Kind,
+    /// Index = half-track - 2 (empty in a .p64).
     pub tracks: Vec<Vec<u8>>,
-    /// The .d64 bytes (sector data, then the error bytes if the image had them).
+    /// A .p64's flux pulses (place, strength), by half-track - 2.
+    pub(crate) pulses: Vec<Vec<crate::p64::Pulse>>,
+    /// The image's bytes; of a .d64 the sector data, then the error bytes if it had them.
+    /// Those of a .p64 stay as they were read.
     pub image: Vec<u8>,
-    /// 35 to 42.
+    /// 35 to 42 (of a .g64 or .p64: 42).
     pub ntracks: usize,
     has_errors: bool,
-    /// Half-tracks written to since the last writeback.
+    /// Half-tracks written to since the last writeback, or that found no place in the image.
     dirty: Vec<bool>,
 }
+
+crate::state::walk_fields!(GcrDisk {
+    kind, tracks, pulses, image, ntracks, has_errors, dirty,
+});
 
 fn offset_of(track: usize, sector: usize) -> usize {
     (1..track).map(sectors).sum::<usize>() * 256 + sector * 256
@@ -120,7 +142,112 @@ fn sector_to_gcr(data: &[u8], out: &mut [u8], track: u8, sector: u8, id: (u8, u8
     four_to_gcr(&[data[255], chk ^ data[255], 0, 0], &mut out[p..]);
 }
 
+const G64_MAGIC: &[u8] = b"GCR-1541\0";
+
 impl GcrDisk {
+    /// A .d64, .g64 or .p64, told apart by what it starts with (and a .d64 by its size).
+    pub fn from_image(image: &[u8]) -> Result<GcrDisk, String> {
+        if image.starts_with(G64_MAGIC) {
+            GcrDisk::from_g64(image)
+        } else if image.starts_with(crate::p64::MAGIC) {
+            GcrDisk::from_p64(image)
+        } else {
+            GcrDisk::from_d64(image)
+        }
+    }
+
+    /// The GCR tracks of a .g64, as VICE's `fsimage_read_gcr_image` takes them: their length
+    /// alone gives their density (the speed zones in the file are not looked at), and a
+    /// half-track the image has no data for reads as $55.
+    pub fn from_g64(image: &[u8]) -> Result<GcrDisk, String> {
+        let bad = |what: String| format!("a .g64 image {what}");
+        let word = |at: usize| Some(u16::from_le_bytes(image.get(at..at + 2)?.try_into().unwrap()) as usize);
+        let cut = || bad("cut off".into());
+        if !image.starts_with(G64_MAGIC) {
+            return Err("not a .g64 image".into());
+        }
+        let n = *image.get(9).ok_or_else(cut)? as usize;
+        let longest = word(10).ok_or_else(cut)?;
+        if n > HALF_TRACKS {
+            return Err(bad(format!("of {n} half-tracks: a 1541 has {HALF_TRACKS}")));
+        }
+        let mut tracks = vec![];
+        for i in 0..HALF_TRACKS {
+            if i >= n {
+                // (VICE too takes the length one half-track off, `half_track / 2` of an index)
+                tracks.push(vec![0; TRACK_SIZE[zone(i / 2)]]);
+                continue;
+            }
+            let at = word(12 + 4 * i).zip(word(14 + 4 * i)).ok_or_else(cut)?;
+            let at = at.0 | at.1 << 16;
+            if at == 0 {
+                tracks.push(vec![0x55; TRACK_SIZE[zone((i + 2) / 2)]]);
+                continue;
+            }
+            if at < 12 + 4 * n {
+                return Err(bad(format!("whose half-track {} lies in its header", i + 2)));
+            }
+            let len = word(at).ok_or_else(cut)?;
+            if len == 0 || len > longest {
+                return Err(bad(format!("with {len} bytes on half-track {} (its longest: {longest})", i + 2)));
+            }
+            tracks.push(image.get(at + 2..at + 2 + len).ok_or_else(cut)?.to_vec());
+        }
+        Ok(GcrDisk {
+            kind: Kind::G64,
+            tracks,
+            image: image.to_vec(),
+            ntracks: HALF_TRACKS / 2,
+            dirty: vec![false; HALF_TRACKS],
+            ..Default::default()
+        })
+    }
+
+    /// The flux pulses of a .p64. What a drive writes stays in memory.
+    pub fn from_p64(image: &[u8]) -> Result<GcrDisk, String> {
+        Ok(GcrDisk {
+            kind: Kind::P64,
+            tracks: vec![Vec::new(); HALF_TRACKS],
+            pulses: crate::p64::read(image, HALF_TRACKS)?,
+            image: image.to_vec(),
+            ntracks: HALF_TRACKS / 2,
+            dirty: vec![false; HALF_TRACKS],
+            ..Default::default()
+        })
+    }
+
+    /// A written half-track goes back into the .g64 (`fsimage_gcr_write_half_track`): over
+    /// its old data, or to the end of the image if it had none or less. VICE also clears what lies
+    /// behind the old data up to the image's longest track; tracks packed closer than that
+    /// would lose their neighbour, so here it stays. False: there is no room for it (a
+    /// half-track beyond the image's table, or longer than its longest may be).
+    fn write_g64(&mut self, i: usize) -> bool {
+        let img = &mut self.image;
+        let (n, longest) = (img[9] as usize, u16::from_le_bytes([img[10], img[11]]) as usize);
+        let raw = &self.tracks[i];
+        if i >= n || raw.len() > longest {
+            return false;
+        }
+        let entry = 12 + 4 * i;
+        let offset = |i: usize| u32::from_le_bytes(img[12 + 4 * i..][..4].try_into().unwrap()) as usize;
+        let mut at = offset(i);
+        let had = if at == 0 { 0 } else { u16::from_le_bytes([img[at], img[at + 1]]) as usize };
+        if raw.len() > had {
+            // the speed zones follow the offsets, unless a track lies there already
+            let zones = at == 0 && (0..n).map(offset).all(|o| o == 0 || o >= 12 + 8 * n);
+            at = img.len().max(12 + 8 * n);
+            img.resize(at + 2 + longest, 0);
+            img[entry..entry + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            let speed = entry + 4 * n;
+            if zones {
+                img[speed..speed + 4].copy_from_slice(&(zone((i + 2) / 2) as u32).to_le_bytes());
+            }
+        }
+        img[at..at + 2].copy_from_slice(&(raw.len() as u16).to_le_bytes());
+        img[at + 2..at + 2 + raw.len()].copy_from_slice(raw);
+        true
+    }
+
     pub fn from_d64(image: &[u8]) -> Result<GcrDisk, String> {
         let (ntracks, has_errors) =
             geometry(image.len()).ok_or_else(|| format!("not a .d64 image ({} bytes)", image.len()))?;
@@ -130,6 +257,7 @@ impl GcrDisk {
             ntracks,
             has_errors,
             dirty: vec![false; HALF_TRACKS],
+            ..Default::default()
         };
         d.encode_all();
         Ok(d)
@@ -182,14 +310,26 @@ impl GcrDisk {
     /// sector is written with what `decode_sector` gives (zeros where it found no header or
     /// no data), and its status goes into the error bytes, which are added to the image
     /// when a sector fails and it had none. Tracks beyond the image are not kept (VICE asks
-    /// whether to extend it; r65 never does).
+    /// whether to extend it; r65 never does): `not_kept` names them.
     pub fn writeback(&mut self, half_track: usize) {
         if !self.dirty[half_track - 2] {
             return;
         }
         self.dirty[half_track - 2] = false;
+        match self.kind {
+            Kind::D64 => {}
+            Kind::G64 => {
+                self.dirty[half_track - 2] = !self.write_g64(half_track - 2);
+                return;
+            }
+            Kind::P64 => {
+                self.dirty[half_track - 2] = true;
+                return;
+            }
+        }
         let track = half_track / 2;
         if track > self.ntracks {
+            self.dirty[half_track - 2] = true;
             return;
         }
         let raw = &self.tracks[half_track - 2];
@@ -214,7 +354,13 @@ impl GcrDisk {
         }
     }
 
-    /// A sector of the image (after `writeback`).
+    /// After `writeback_all`: the half-tracks (2 = track 1) that were written to but have no
+    /// place in the image.
+    pub fn not_kept(&self) -> Vec<usize> {
+        (0..self.dirty.len()).filter(|&i| self.dirty[i]).map(|i| i + 2).collect()
+    }
+
+    /// A sector of a .d64 image (after `writeback`).
     pub fn sector(&self, track: usize, sector: usize) -> &[u8] {
         let off = offset_of(track, sector);
         &self.image[off..off + 256]
@@ -488,7 +634,7 @@ pub fn read_sector(raw: &[u8], track: u8, sector: u8) -> Option<[u8; 256]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn blank_d64() -> Vec<u8> {
@@ -655,5 +801,130 @@ mod tests {
         assert_eq!(img, before);
         add_prg(&mut img, b"SMALL", &[1, 8, 0]).unwrap();
         assert!(add_prg(&mut [], b"X", &[1, 8]).is_err());
+    }
+
+    /// The .g64 of a disk's first `n` half-tracks; those of zeros only are left out.
+    pub(crate) fn g64(d: &GcrDisk, n: usize) -> Vec<u8> {
+        let longest = d.tracks.iter().map(Vec::len).max().unwrap();
+        let mut img = [G64_MAGIC, &[n as u8], &(longest as u16).to_le_bytes(), &vec![0; 8 * n]].concat();
+        for (i, t) in d.tracks[..n].iter().enumerate().filter(|(_, t)| t.iter().any(|&b| b != 0)) {
+            let at = img.len() as u32;
+            img[12 + 4 * i..][..4].copy_from_slice(&at.to_le_bytes());
+            img.extend((t.len() as u16).to_le_bytes());
+            img.extend(t);
+            img.resize(at as usize + 2 + longest, 0);
+        }
+        img
+    }
+
+    #[test]
+    fn a_g64_has_the_tracks_it_was_made_of() {
+        let d = GcrDisk::from_d64(&blank_d64()).unwrap();
+        let g = GcrDisk::from_image(&g64(&d, 70)).unwrap();
+        assert_eq!((g.kind, g.ntracks, g.tracks.len()), (Kind::G64, 42, HALF_TRACKS));
+        for i in 0..70 {
+            if i % 2 == 0 {
+                assert_eq!(g.tracks[i], d.tracks[i], "half-track {}", i + 2);
+            } else {
+                assert!(g.tracks[i].iter().all(|&b| b == 0x55), "half-track {} has no data", i + 2);
+            }
+        }
+        assert!(g.tracks[70].iter().all(|&b| b == 0), "beyond the image");
+    }
+
+    #[test]
+    fn what_was_written_goes_back_into_the_g64() {
+        let d = GcrDisk::from_d64(&blank_d64()).unwrap();
+        let before = g64(&d, 70);
+        let mut g = GcrDisk::from_image(&before).unwrap();
+        g.writeback_all();
+        assert_eq!(g.image, before, "nothing written");
+        g.tracks[2][100] ^= 0xff; // over the old data
+        g.tracks[3][7] = 0xa5; // a half-track the image had no data for
+        g.mark_dirty(4);
+        g.mark_dirty(5);
+        g.writeback_all();
+        assert_eq!(g.image.len(), before.len() + 2 + 7692);
+        let again = GcrDisk::from_image(&g.image).unwrap();
+        assert_eq!(again.tracks, g.tracks);
+        // the zone of the new track
+        assert_eq!(g.image[12 + 4 * 70 + 4 * 3..][..4], [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_track_written_to_a_tight_g64_leaves_its_neighbour_alone() {
+        // three half-tracks, no speed zones, no padding: 1 (short), 1.5 (none), 2
+        let mut img = [G64_MAGIC, &[3], &7692u16.to_le_bytes(), &[24, 0, 0, 0, 0, 0, 0, 0]].concat();
+        img.extend((24u32 + 2 + 7680).to_le_bytes());
+        for (len, v) in [(7680u16, 0x11), (7000, 0x22)] {
+            img.extend(len.to_le_bytes());
+            img.extend(vec![v; len as usize]);
+        }
+        let mut g = GcrDisk::from_image(&img).unwrap();
+        for (i, v) in [(0, 0x33), (1, 0x44)] {
+            g.tracks[i][7] = v;
+            g.mark_dirty(i + 2);
+        }
+        g.writeback_all();
+        assert_eq!(g.not_kept(), []);
+        assert_eq!(GcrDisk::from_image(&g.image).unwrap().tracks, g.tracks);
+    }
+
+    #[test]
+    fn a_track_that_grew_moves_behind_the_others() {
+        // two half-tracks, packed tight; the first grows, then the last one does
+        let mut img = [G64_MAGIC, &[2], &7692u16.to_le_bytes()].concat();
+        img.extend([20u32, 20 + 2 + 7680].map(u32::to_le_bytes).concat());
+        for v in [0x11, 0x22] {
+            img.extend(7680u16.to_le_bytes());
+            img.extend([v; 7680]);
+        }
+        let mut g = GcrDisk::from_image(&img).unwrap();
+        for i in [0, 1] {
+            g.tracks[i].resize(7692, 0x33);
+            g.mark_dirty(i + 2);
+            g.writeback_all();
+            assert_eq!(GcrDisk::from_image(&g.image).unwrap().tracks, g.tracks);
+        }
+    }
+
+    #[test]
+    fn a_track_without_a_place_in_the_image_is_named() {
+        let d = GcrDisk::from_d64(&blank_d64()).unwrap();
+        let mut img = g64(&d, 70);
+        // no data for track 1, and no track of this image may be as long as that one would be
+        img[10..12].copy_from_slice(&7142u16.to_le_bytes());
+        for e in img[12..12 + 4 * 34].chunks_mut(4) {
+            e.fill(0);
+        }
+        let mut g = GcrDisk::from_image(&img).unwrap();
+        for ht in [2, 36, 80] {
+            g.mark_dirty(ht);
+        }
+        g.writeback_all();
+        assert_eq!((g.not_kept(), &g.image), (vec![2, 80], &img));
+        let mut d = d;
+        d.mark_dirty(72);
+        d.writeback_all();
+        assert_eq!(d.not_kept(), [72]);
+    }
+
+    #[test]
+    fn a_damaged_g64_is_refused() {
+        let d = GcrDisk::from_d64(&blank_d64()).unwrap();
+        let good = g64(&d, 2);
+        for len in (0..200).chain(good.len() - 200..good.len()) {
+            assert!(GcrDisk::from_g64(&good[..len.min(7705)]).is_err(), "{len} bytes of it");
+        }
+        let with = |at: usize, bytes: &[u8]| {
+            let mut v = good.clone();
+            v[at..at + bytes.len()].copy_from_slice(bytes);
+            GcrDisk::from_image(&v).unwrap_err()
+        };
+        assert!(with(9, &[85]).contains("85 half-tracks"));
+        assert!(with(12, &[5, 0]).contains("in its header"));
+        assert!(with(12, &[0xff; 4]).contains("cut off"));
+        assert!(with(28, &[0, 0]).contains("with 0 bytes"));
+        assert!(with(28, &[0xff, 0xff]).contains("with 65535 bytes"));
     }
 }

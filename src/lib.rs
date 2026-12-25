@@ -10,15 +10,23 @@
 pub mod addressing;
 pub mod assembler;
 pub mod c64;
+pub mod cart;
 mod colorram;
 pub mod drive1541;
+pub mod explore;
 pub mod gcr;
+pub mod input;
 pub mod nmos;
+mod p64;
 pub mod profile;
 pub mod psid;
+pub mod reu;
+pub mod screen;
 pub mod sid;
 pub mod sidsound;
+pub mod state;
 mod dispatch;
+mod eapi;
 pub mod disassembler;
 pub mod tables;
 pub mod via;
@@ -36,6 +44,16 @@ pub trait Bus {
     /// fetches the NMI vector instead (what it pushed stays).
     fn nmi_takes_over(&mut self) -> bool {
         false
+    }
+    /// Real-chip mode only: the read just made had to wait (on a C64 the VIC had the bus).
+    /// Of the unstable opcodes SHA, SHX, SHY and SHS then store the register as it is,
+    /// without the AND with the high byte + 1.
+    fn read_waited(&self) -> bool {
+        false
+    }
+    /// Real-chip mode only: the constant ANE ($8B) ORs into A; it differs from chip to chip.
+    fn ane_constant(&self) -> u8 {
+        0xee
     }
 }
 
@@ -98,6 +116,35 @@ pub struct Mpu {
     jam_op: u8,
 }
 
+state::walk_fields!(Mpu {
+    a, x, y, sp, p, pc, processor_cycles, excycles, addcycles, start_pc, rmw_double_write, real_chip, jammed, jam_op,
+});
+
+/// Why [`Mpu::call`] did not come back; `pc` is where the CPU stood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// A JAM opcode at `pc` stopped the CPU (real-chip mode), or it was stopped already.
+    Jam { pc: u16 },
+    /// Not back within `max_cycles`; `pc` is the instruction that would come next.
+    Timeout { pc: u16 },
+    /// The routine took its return address off the stack, or changed it, and went
+    /// elsewhere: `pc` is the instruction that did it (the `PLA` that pulled the address,
+    /// or the `RTS`/`RTI` that left for another place).
+    PulledReturn { pc: u16 },
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Jam { pc } => write!(f, "the CPU jammed at ${pc:04x}"),
+            CallError::Timeout { pc } => write!(f, "not back in time (the CPU is at ${pc:04x})"),
+            CallError::PulledReturn { pc } => write!(f, "the routine does not return to its caller (${pc:04x} drops or changes the return address)"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
 impl Mpu {
     /// Like py65's `MPU(memory)`: py65's default start PC is $0000 (not the reset vector).
     pub fn new<B: Bus + ?Sized>(bus: &mut B) -> Self {
@@ -149,6 +196,84 @@ impl Mpu {
         self.processor_cycles =
             self.processor_cycles.wrapping_add(tables::CYCLES[op as usize] as u64 + self.excycles as u64);
         op
+    }
+
+    /// Call the routine at `addr` as a `JSR` would and run it to its `RTS`: gives the cycles
+    /// from its first instruction to the end of that `RTS` (a `JSR`'s own 6 not counted).
+    /// A, X, Y, the flags and the stack pointer go in as they are and come out as the
+    /// routine left them; the PC is afterwards what it was before.
+    ///
+    /// The return address goes on the stack at SP, so SP needs to point at free stack
+    /// ($FF after `new`). The routine may call others, itself too, use the stack, and pull
+    /// its return address as long as it puts it back. No interrupts are taken. After an
+    /// error the CPU stands where it stopped, stack included: set `sp` before the next call.
+    ///
+    /// ```
+    /// let mut mem = Box::new([0u8; 0x10000]);
+    /// mem[0x1000..0x1003].copy_from_slice(&[0xe8, 0xe8, 0x60]); // INX INX RTS
+    /// let mut cpu = r65::Mpu::new(&mut *mem);
+    /// cpu.x = 5;
+    /// assert_eq!(cpu.call(&mut *mem, 0x1000, 100), Ok(10));
+    /// assert_eq!(cpu.x, 7);
+    /// ```
+    pub fn call<B: Bus + ?Sized>(&mut self, bus: &mut B, addr: u16, max_cycles: u64) -> Result<u64, CallError> {
+        if self.jammed {
+            return Err(CallError::Jam { pc: self.pc.wrapping_sub(1) });
+        }
+        let back = self.pc;
+        self.st_push_word(bus, back.wrapping_sub(1));
+        let home = self.sp; // where the return address is on top
+        self.pc = addr;
+        let start = self.processor_cycles;
+        let mut pulled = None; // the instruction that pulled the return address
+        let mut inner = 0; // calls made while it was off the stack
+        let mut moved = false; // TXS put SP above it: a second stack, or data in the page
+        // RTS RTI PLA PLP JSR PHA PHP TXS: what the check below looks at
+        const STACK_OP: [bool; 256] = {
+            let mut t = [false; 256];
+            let ops = [0x60, 0x40, 0x68, 0x28, 0x20, 0x48, 0x08, 0x9a];
+            let mut i = 0;
+            while i < ops.len() {
+                t[ops[i]] = true;
+                i += 1;
+            }
+            t
+        };
+        // py65 mode charges nothing for undocumented opcodes: count instructions too
+        for _ in 0..=max_cycles {
+            let (pc, sp) = (self.pc, self.sp);
+            let op = self.step(bus);
+            let used = self.processor_cycles.wrapping_sub(start);
+            if self.jammed {
+                return Err(CallError::Jam { pc });
+            }
+            if used > max_cycles {
+                break;
+            }
+            if !STACK_OP[op as usize] {
+                continue;
+            }
+            let own = home.wrapping_sub(sp); // the routine's bytes on top of its return address
+            match op {
+                0x60 if own == 0 && self.pc == back && pulled.is_none() => return Ok(used),
+                0x60 if inner > 0 => inner -= 1,
+                0x60 | 0x40 if pulled.is_some() => break,
+                0x60 if own <= 1 && !moved => return Err(CallError::PulledReturn { pc }),
+                0x40 if own <= 2 && !moved => return Err(CallError::PulledReturn { pc }),
+                0x68 | 0x28 if own == 0 && !moved && pulled.is_none() => pulled = Some(pc),
+                0x20 if pulled.is_some() => inner += 1,
+                0x48 | 0x08 if self.sp == home && inner == 0 => pulled = None, // put back
+                0x9a => {
+                    moved = (home.wrapping_sub(self.sp) as i8) < 0;
+                    (pulled, inner) = (None, 0);
+                }
+                _ => {}
+            }
+        }
+        Err(match pulled {
+            Some(pc) => CallError::PulledReturn { pc },
+            None => CallError::Timeout { pc: self.pc },
+        })
     }
 
     /// The cycles `step` charges for this opcode before page-crossing and branch extras,

@@ -1,0 +1,12 @@
+# The rules alone, called as one routine.
+program corridors.prg
+labels  corridors.txt
+setup   call init
+step    call tick
+input   up:    poke mv=1
+input   down:  poke mv=2
+input   left:  poke mv=3
+input   right: poke mv=4
+state   pos have map:63
+ignore  moves
+goal    won = 1

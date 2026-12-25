@@ -805,3 +805,23 @@ fn raster_compare_written_for_the_current_line_triggers_as_in_vice() {
         assert!(writes_in_last_cycle >= 1, "{name}: no write in the line's last cycle");
     }
 }
+
+/// tests/data/vice/two_irqs_stall.asm: a timer's and a raster interrupt that begin in the same
+/// stall of the CPU. VICE notes the timer's only after the stall, so the raster's later start
+/// counts. The clock, the PC and the sum of the interrupted addresses ($04-$05) after
+/// 2,600,000 instructions, from VICE's monitor, for three places of the timer.
+#[test]
+fn two_interrupts_in_one_stall() {
+    for (place, clock, pc, sum) in [(5, 7_980_016, 0x087d, 0x7eab), (7, 7_980_023, 0x087f, 0x7e10), (8, 7_980_045, 0x0881, 0x7e0a)] {
+        let Some(mut m) = machine() else { return };
+        let mut prg = include_bytes!("data/vice/two_irqs_stall.prg").to_vec();
+        assert_eq!(prg[104..106], [0xa2, 7]); // LDX #7
+        prg[105] = place;
+        m.autostart_like_vice(&prg).unwrap();
+        while m.instructions < 2_600_000 {
+            m.step();
+        }
+        let got = m.bus.ram[4] as u32 | (m.bus.ram[5] as u32) << 8;
+        assert_eq!((m.bus.clock, m.cpu.pc, got), (clock, pc, sum), "place {place}");
+    }
+}

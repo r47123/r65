@@ -1,6 +1,6 @@
 [package]
 name = "r65"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"   # let-chains (`if let … && …`); older cargo fails on edition 2024
 description = "A Rust port of py65's 6502 core: same registers, cycles and memory accesses, step for step"

@@ -28,9 +28,14 @@ VICE 3.10 (GPL-2.0-or-later)
   src/drive1541.rs drive.c, drivecpu.c, drivesync.c, rotation.c,
                    via1d1541.c, via2d.c, iecbus.c, c64cia2.c (Andreas Boose,
                    Daniel Sladic, Ettore Perazzoli, Andre Fachat, Teemu Rantanen, Istvan
-                   Fabian, Peter Rittwage, Marco van den Heuvel)
-  src/gcr.rs       gcr.c, fsimage-dxx.c (Andreas Boose, Daniel Sladic,
+                   Fabian, Benjamin Rosseaux, Peter Rittwage, Marco van den Heuvel)
+  src/gcr.rs       gcr.c, fsimage-dxx.c, fsimage-gcr.c (Andreas Boose, Daniel Sladic,
                    Kajtar Zsolt)
+  src/reu.rs       reu.c (Wolfgang Moser, Jouko Valta, Richard Hable, Ettore Perazzoli)
+  src/cart.rs      crt.c, c64cartmem.c, c64-generic.c, actionreplay.c, atomicpower.c,
+                   retroreplay.c, easyflash.c, flash040core.c, supergames.c, pagefox.c,
+                   georam.c, dqbb.c, ramcart.c, isepic.c, plus60k.c (Andreas Boose, Marco
+                   van den Heuvel, groepaz, ALeX Kazik, Hannu Nuotio, Marko Makela)
   src/psid.rs      psid.c and the PSID driver psiddrv.a65 (Dag Lem)
   src/vicerand.rs  lib.c's random number generator (Andreas Boose, Marco van den Heuvel)
                    and ram.c's power-up RAM pattern (Andreas Matthies)
@@ -44,8 +49,17 @@ reSID 1.0 as included in VICE 3.10 (GPL-2.0-or-later)
   src/sid.rs       the envelope generator (envelope.cc)
   src/resid/       the sampled combined-waveform tables, copied unchanged
 
-Each of these files carries a notice that it was modified (translated from C/C++ to Rust
-and adapted to r65's machine model) and when, as GPL-2.0 section 2(a) asks.
+P64 reference implementation (zlib licence)
+  Copyright (c) 2011-2012, Benjamin Rosseaux.
+  src/p64.rs       translated from p64.c as included in VICE 3.10; the notice is in the file
+
+EasyFlash EasyAPI 1.4 for the Am29F040 (zlib licence)
+  (c) 2009-2010 Thomas 'skoe' Giesel.
+  src/eapi.rs      its 768 bytes, unaltered; the notice is in the file
+
+Each of the files translated from VICE and reSID carries a notice that it was modified
+(translated from C/C++ to Rust and adapted to r65's machine model) and when, as GPL-2.0
+section 2(a) asks.
 
 Test data fetched at test time (not included): Klaus Dormann's 6502 functional test
 (GPL-3.0), Wolfgang Lorenz's C64 test suite (from VICE's repository), Tom Harte's 6502

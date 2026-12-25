@@ -24,6 +24,10 @@ pub struct ViceRand {
     state: u64,
 }
 
+crate::state::walk_fields!(ViceRand {
+    state,
+});
+
 impl ViceRand {
     /// As `lib_rand_seed(seed)`: the state is the seed, and the first output (taken
     /// directly from it) is thrown away.

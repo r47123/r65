@@ -138,13 +138,23 @@ assert_eq!(dis.instruction_at(|a| mem[(a - 0xc000) as usize], 0xc000), (3, "JSR 
 | `src/addressing.rs`, `src/assembler.rs`, `src/disassembler.rs` | py65's `AddressParser`, assembler and disassembler |
 | `src/nmos.rs` | real-chip mode: the cycle-exact core, one bus access per cycle, undocumented opcodes, reset and interrupt entry |
 | `src/c64.rs`, `src/bin/c64run.rs` | a small headless C64 around the core, see below |
+| `src/state.rs` | a C64's whole state as bytes: save, load, hash, list the differences |
+| `src/screen.rs` | the text on the screen, split screens included, and the patterns to look for in it |
+| `src/input.rs` | input scripts (`c64run --input`): frames, and lines that wait for a text, an arrival or a read |
 | `src/vicdraw.rs` | the VIC's draw pipeline, cycle by cycle, as VICE's x64sc (`vicii-draw-cycle.c`) |
+| `src/explore.rs`, `src/bin/explore.rs` | the explorer: searches a program's states, see below |
 | `src/profile.rs` | cycles per routine per frame (`c64run --profile`), label files |
 | `src/sid.rs` | the SID: registers, envelopes, oscillators, combined waveforms, the data bus ($D41B, $D41C, which voices sound), and `Audio` for `--wav` |
 | `src/psid.rs` | `.sid` tunes (PSID/RSID): header, and VICE's PSID driver, started as vsid starts it |
 | `src/drive1541.rs` | the 1541 disk drive as VICE's true drive emulation: its CPU and DOS ROM, the IEC bus, the disk turning under the head |
 | `src/via.rs` | the 6522 VIA (VICE's viacore: timers, ports, CA/CB lines), used by the drive |
-| `src/gcr.rs` | .d64 images as GCR tracks (VICE's layout, skew and error codes), written tracks decoded back; a small .d64 writer for tests |
+| `src/gcr.rs` | .d64 images as GCR tracks (VICE's layout, skew and error codes), written tracks decoded back; .g64 images; a small .d64 writer for tests |
+| `src/p64.rs` | .p64 images (flux pulses), read only; from Benjamin Rosseaux's reference implementation, its notice in the file |
+| `src/reu.rs` | the RAM expansion unit and its transfers |
+| `src/cart.rs`, `src/eapi.rs` | cartridges from .crt files and memory expansions; the EasyFlash's flash driver by Thomas Giesel, its notice in the file |
+| `tests/foundation.rs` | `Mpu::call`, running for a length, the write log, saved states (loaded in the middle of a frame, and with the drive loading and saving), scripts that wait |
+| `tests/explore.rs`, `examples/explore/` | the explorer on its demo puzzle, with its mistakes put in on purpose |
+| `tests/screen.rs` | split screens, bitmaps, patterns, and c64run's options: pokes, address names, dropped frames, the run over time, the input log; `tools/frame-diff.py` |
 | `tests/drive.rs` | directory, LOAD, SAVE through the drive, and a whole LOAD pinned to VICE's cycles |
 | `src/sidsound.rs` | the SID's analogue side ported from reSID (VICE 3.10): DACs, filter, mixer, external filter, resampler |
 | `src/resid/` | reSID's sampled combined waveforms of real chips (GPL-2+, see its README) |
@@ -153,10 +163,12 @@ assert_eq!(dis.instruction_at(|a| mem[(a - 0xc000) as usize], 0xc000), (3, "JSR 
 | `tools/py65_asm_oracle.py` | writes `tests/data/py65_asm.txt`: what py65's assembler, disassembler and address parser make of 31,844 inputs |
 | `tools/test_gen_dispatch.py` | mutation test of the generator |
 | `tools/py65_klaus.py` | the Klaus test on py65, timed |
-| `tools/vice-compare.sh` | a c64run picture against VICE's at the same cycle, in differing pixels |
+| `tools/vice-compare.sh` | a c64run picture against VICE's at the same cycle, in differing pixels; the same input for both |
+| `tools/vice-input.py` | runs a program in VICE with the input of an r65 run (`--input-log`), each action before the same instruction; used by `vice-compare.sh` |
+| `tools/frame-diff.py` | the first frame at which two `--shots-every` folders part |
 | `tools/vic-stress.py` | programs that write VIC registers at pseudo-random cycles, to compare pictures with VICE |
 | `tools/vice-trace.sh` | the cycles at which the CPU reaches given addresses, in VICE and in c64run; prints the first difference |
-| `tools/vice-diff.py` | the whole machine against VICE after K instructions (clock, registers, all RAM, colour RAM, VIC registers), and a search for the first instruction at which the two part |
+| `tools/vice-diff.py` | the whole machine against VICE after K instructions (clock, registers, all RAM, colour RAM, VIC registers, picture), and a search for the first instruction at which the two part |
 | `tools/harte.py`, `tools/harte.sha256`, `tools/harte_bin.sha256` | fetches and converts Tom Harte's 6502 tests (pinned commit, SHA-256 per downloaded and per converted file) |
 | `tests/harte.rs` | real-chip mode against those tests; py65 mode's differences pinned |
 | `tests/vice_timing.rs`, `tests/data/vice/` | the C64's timing against numbers recorded from VICE, with the probe programs |
@@ -243,13 +255,11 @@ banks 1 and 2. Pictures are in the colours VICE 3.10 writes into its screenshots
 Sprite collisions ($D01E/$D01F, their interrupts) are found by drawing each line as it
 ends, from the program's first read of those registers or its first enabling of a
 collision interrupt on (the last frame's lines are drawn at that moment); that costs
-about 3.5 times the speed, so programs that never look stay fast. `--collisions` starts
-it at power-on. A read in the middle of a line sees the collisions of the pixels drawn
+5 to 15 % (only lines with sprites are drawn, without colours: `Draw::collide`).
+`--collisions` starts it at power-on. A read in the middle of a line sees the collisions of the pixels drawn
 up to its cycle, as in VICE (the line so far is replayed), and a read clears its register
 one cycle later, losing that cycle's collisions as VICE does (`tests/data/vice/collide.asm`).
-The collision interrupt itself comes at that read, at a read or write of $D019/$D01A,
-or when the line ends, not at the pixel; acknowledging it in the middle of a line
-clears what that line found so far. Collisions from before the first look are only
+The collision interrupt comes in the cycle of the pixel. Collisions from before the first look are only
 those of the last frame, and a program that only polls $D019 for the collision bits
 (no collision interrupt on, no read of $D01E/$D01F) needs `--collisions`.
 Random programs that write VIC registers at every cycle of the line
@@ -316,7 +326,9 @@ Time is kept per cycle where a program can see it. All of this was measured in V
 +autostart-delay-random`: RUN is typed one instruction after 3 s have passed; VICE's
 default adds a random delay), and a picture shows the screen as it is at that cycle,
 as VICE's screenshot does. `tools/vice-compare.sh GAME.prg CYCLES` counts the pixels
-in which the two differ; `tools/vice-trace.sh GAME.prg CYCLES ADDR…` compares the
+in which the two differ, with `--input SCRIPT` and `--poke` for both (joysticks, keys, typed
+text and pokes reach VICE before the same instruction as in r65; `--disk` gives each its own
+copy); `tools/vice-trace.sh GAME.prg CYCLES ADDR…` compares the
 cycles at which the CPU reaches the given addresses (`c64run --trace ADDR` prints
 them; with `--regs` also A, X, Y, SP and P). `8:ADDR` is an address in the drive's CPU
 (with a .d64 to boot or `--disk DISK.d64`; VICE works on copies, as it writes SAVEs into
@@ -348,9 +360,20 @@ Worth knowing when using it (`c64run --help` has the rest):
   was seen, so the picture at the end can be half drawn. The screen's text is read in the
   character set the VIC shows (`--text`; the KERNAL's upper-case set gives `READY.`) and in
   the lower-case set (`ready.`, as `C64::screen_text` reads it); a milestone counts in
-  either.
+  either. `"GAME OVER & SCORE"` are two texts in the same frame, `{$51}` is a screen code,
+  and an umlaut stands for any character the program has drawn itself.
 - **Input.** Joystick directions join with `+` or `,` (`joy2 up+fire`); in a file, one
   entry per line and `#` comments; inline, `;` separates them.
+- **Input that waits.** A line can begin with what it waits for instead of a frame:
+  `@"PRESS FIRE" joy2 fire` (that is on the screen), `@main_loop:3 joy2 left` (the CPU
+  comes to a label or address for the third time), `@read:$dc00:50 joy2 right` (just before
+  the 50th read of a chip register). `+5 joy2 -` comes 5 frames after the line above, also
+  when that one waited. The `@` lines wait for each other in their order. The report gives
+  the frame and cycle of each, and names one that never came. Several `--input` add up to
+  one script.
+- **`--watch ADDR[:COUNT]`** (or a label) lists every write to these addresses: old and new
+  value, clock, frame, raster line, cycle and the instruction's address. Writes to a chip
+  are marked `(io)`, those to the RAM under it are not.
 - **`--peek`** shows memory as the CPU sees it ($01 decides what is at $D000-$DFFF);
   `--peek 'io:$d020'` reads the chip (quoted: `$` means something to the shell), `--peek 'ram:$a000:16'` the RAM under the BASIC ROM.
   Numbers are decimal unless written `$hex` or `0xhex` (`--peek 30` is address 30).
@@ -361,13 +384,44 @@ Worth knowing when using it (`c64run --help` has the rest):
 - **`--disasm ADDR[:N]`** (or a label) disassembles N instructions at the end, with the
   labels of `--labels FILE` (or `--profile`'s) on addresses and operands; undocumented
   opcodes under VICE's monitor names.
-- **Collisions** cost about 3.5 times the speed, from the program's first look at them on.
+- **Collisions** cost 5 to 15 % of the speed, from the program's first look at them on.
+- **Addresses** are written the same way in every option and in scripts: a label (`--labels
+  FILE`), `$c403`, `0xc403`, `c403`, `0810`, or decimal `50179`. Bare digits are decimal
+  unless there are four of them with a letter or a leading 0.
+- **`--poke ADDR=VAL[,VAL]`** writes bytes just before the program's first instruction; `poke`
+  in a script does it later (`@game_start poke lives=9`).
+- **Split screens.** The text is read as the VIC drew it, each row from its own screen
+  address. In bitmap mode the report says that there is no text.
+- **The run over time.** `--text-every N`, `--peek-every N ADDR`, `--shots-every N DIR`, each
+  also as `N:FROM-TO`. `tools/frame-diff.py A B` names the first frame at which two folders
+  of pictures part, and where in the picture.
+- **`--dropped ADDR[:N]`** counts the frames a program misses. ADDR is the instruction right
+  after its wait for the frame (N: it should come by every N frames).
+- **`type` and the program.** `type` fills the keyboard buffer whether the program reads it
+  or not, so a program that empties the buffer first loses the keys: wait for the prompt,
+  `@"NAME?" type ADA\r`.
+- **Bots** (programs that look at the game and press keys): stop at a label the main loop
+  passes once per frame (`C64::run_to_next`), not at a clock value or after a frame's cycles,
+  or half of the variables are this turn's and half the last one's.
+- **Other machines.** The default is a PAL C64C. `--old-vic` gives it the 6569 of the older
+  boards (`--old-cia` their CIAs, `--sid 6581` their SID); `--ntsc` makes it an American one
+  (65 cycles, 263 lines, 60 Hz; the 8562, with `--old-vic` the 6567R8), `--ntsc-old` one of the first
+  (64 cycles, 262 lines; the 6567R56A). NTSC pictures are 384x247, as VICE's.
+- **The expansion port.** `--reu KB` is a RAM expansion unit of 128 KB to 16 MB, `--cart
+  FILE.crt` a cartridge (plain 8K, 16K and ultimax, Action Replay, Atomic Power, Retro and
+  Nordic Replay, EasyFlash, Super Games, Pagefox; no freeze buttons, and what an EasyFlash writes is
+  not saved), `--expansion NAME` one of `georam`, `dqbb`, `ramcart`, `isepic` and
+  `plus60k`.
+- **`--seed N`** changes what VICE's random numbers change: some flipped bits in the power-on
+  RAM, the jitter of the time-of-day clocks, the leak times of the port bits. It does not
+  change what a game makes of `$D41B`, `$D012`, the timers or the KERNAL's RND when the input
+  is the same: for another course of the game change the input's timing, or poke its seed.
 
 ### Comparing with VICE
 
 `tools/vice-diff.py PROGRAM --at K` stops VICE after K instructions and runs c64run to
 the clock VICE stopped at, then compares the instruction count, the clock, the
-registers, all 64 KB of RAM, the colour RAM and the VIC's registers. VICE's
+registers, all 64 KB of RAM, the colour RAM, the VIC's registers and the picture. VICE's
 instruction count and c64run's start at the same instruction, so K means the same in
 both; c64run cannot stop before the program has started. `--find` looks for
 the first instruction at which the two part: it probes evenly spaced points (`--scan`,
@@ -422,10 +476,11 @@ Game tests: `--input SCRIPT` presses joystick directions, fire and keys by frame
 cycle 985,248, VICE's wait for the KERNAL), `type "PRINT#15,A;B"`
 keeps `;` and `#`, `{$a0}` types any PETSCII code), `--until-text` stops at a text on
 the screen (several form a sequence of milestones, each reported with its frame; each
-must appear after the one before it was found, so two texts drawn on the same screen
-can't both be milestones: use the one drawn last), `--expect-text`,
+must appear after the one before it was found; two texts drawn on the same screen are one
+milestone, `A & B`), `--expect-text`,
 `--expect ADDR=VAL` and `--peek ADDR[:N]` check the end state. The exit code is 1 when
-a check fails, and the screen is printed. A small shell script around this can build a
+a check fails or the program does not start (a LOAD from disk that fails: the machine
+runs on, and picture, text and RAM show why), and the screen is printed. A small shell script around this can build a
 set of games and check their milestones after every change, a game played from title
 to game over by an input script in a second or two.
 
@@ -518,6 +573,13 @@ What is pinned, and by what:
   compare with VICE inside the test suite.
 - **Lorenz's suite** (`tests/lorenz.rs`): the CPU and both CIA chips, judged by the
   programs themselves.
+- **VICE's own test bench** (`testbench` in VICE's repository, r46550; run by hand on
+  2026-12-25, its programs are not part of this repository): of the 1,405 tests for
+  the C64, 1,275 pass and 94 fail, and the results VICE publishes for its own x64sc (r45942)
+  list all of these 94 as failed on the same chip. For 34 the bench has no reference picture. Two were
+  not run: one needs a 1581 drive, one a PLUS256K, on which x64sc itself times out. The NTSC programs were
+  also compared with x64sc 3.10 picture by picture: 120 of 121 are the same, the other shows the random
+  jitter of the time-of-day clock.
 - **Unit tests** in `src/c64.rs`: the pieces one by one (BA, badlines, CIA delay
   stages, NMI edges, edge-case probes). They pin what the code does;
   where no VICE recording covers a case (a sprite turned off in cycle 55), they are
@@ -560,6 +622,13 @@ about half the speed. `--disk-out` keeps the result, written back as VICE writes
 each written track decoded sector by sector, its error bytes set where a sector does not
 decode (and cleared where it is written good again).
 
+`--disk` also takes a .g64 (the tracks as GCR bytes) and a .p64 (every flux pulse with its
+place and strength), as copy-protected disks need them. Both turn under the 16 MHz
+simulation from the start, as in VICE; like VICE, r65 takes a .g64 track's density from its length and
+not from the file's speed zones. What is written goes back into a .g64; .p64 images are
+only read (`--disk-out` refuses them). Writes to a track the image has no room for are not
+kept, as in VICE; `--disk-out` says which.
+
 The CIAs' time-of-day clocks are VICE's: a mains tick every 1/50 s on VICE's schedule
 (including its habit of handling a tick that falls into a badline stall only when the
 CPU reads again), the 5/6-tick divider of CRA bit 7, BCD with AM/PM, the latch on
@@ -572,11 +641,9 @@ such tie on, the two can draw different numbers: a program that polls the clock 
 tenth within one poll loop of `x64sc -seed N`, not always in the same cycle
 (tests/vice_timing.rs).
 
-Not modelled: the old VIC (6569: no grey dot) and the first C64's discrete glue
-logic, VICE's order of CIA 1 and CIA 2 TOD ticks that fall into the same cycle (see
-above), the CIAs' serial port (SDR only reads back what
-was written), CNT and FLAG, the drive VIAs' shift register (no bit moves, no interrupt
-comes) and their CA2/CB1/CB2 as inputs, light pen, the SID's sound in reSID's other
+Not modelled: the first C64's discrete glue logic, VICE's order of CIA 1 and CIA 2 TOD ticks that fall into the same cycle (see
+above), the CIAs' serial port as an input (it sends, with its interrupt), CNT and FLAG, the drive VIAs' shift register (no bit moves, no interrupt
+comes) and their CA2/CB1/CB2 as inputs, freeze buttons, the SID's sound in reSID's other
 sampling modes (only VICE's default, resampling, is ported), tape, and a disk drive
 unless one is asked for (`--disk`; without it a program's KERNAL LOAD of a second file
 fails). A raster compare written for the current line triggers from the cycle after
@@ -587,11 +654,8 @@ sound. What is done and what is open: `STATUS.md`.
 
 Known VIC differences, each still to be swept against VICE: a sprite collision in the
 first lines of a frame, found on demand, can differ from what the picture later shows
-(the replay starts the frame from the last frame's end, the picture from empty shift
-registers); a sprite whose DMA is off reads its three bytes as the idle fetch, where
-VICE takes the first from the CPU's last bus value (a collision with such a sprite can
-differ after a write in its cycles); a $D011 write in a line's last cycle is judged
-against that line, where VICE's first look is in the next; the VIC starts at power-on in
+(the replay starts the frame from the last frame's end, the picture from
+its last line); the VIC starts at power-on in
 idle state (VICE starts in display state), which shows only in the first frame or with
 own ROMs; the glue's bank 3 between banks 1 and 2 holds for the VIC's own fetches, not
 for an idle-bus read in the next cycle. A badline begun late is fetched at the CPU's next
@@ -625,7 +689,50 @@ the moments the CPU reaches given addresses (`m.hits`), `m.run_until_pc(addr, ma
 to one (`Labels::addr("name")` looks a label up), `m.bus.queue_keys(b"RUN\r")` types,
 `m.screen_text_shown()` reads the screen in the character set the VIC shows. A `C64` can
 be cloned, sound renderer and drive included: save a moment and go back to it.
+
+**Running for a length.** `m.run_for(cycles)`, `m.run_frames(n)`, and
+`m.run_to_next(addr, max)`: on to the CPU's *next* arrival at `addr`, also from `addr`
+itself. To look at a game once per frame, stop at code that runs once per frame (its
+raster interrupt, the top of its main loop), not at a clock value: there the game's
+variables belong together, while after `run_frames(1)` they may be half updated.
+
+**One routine alone.** `Mpu::call(&mut mem, addr, max)` runs a routine until it returns
+and gives its cycles; a JAM, the limit, or a routine that takes its return address off the
+stack is an error with the address. Any `Bus` will do, a plain `[u8; 65536]` too.
+
+**Who wrote that?** `m.log_writes(addr, len)`, run, then `m.take_writes()`: the lines of
+`--watch` as data. `m.stop_log()` ends it.
+
+**States as data.** `m.save_state()` gives bytes, `C64::load_state(&bytes, Roms::find()?)`
+a machine that runs on exactly as the saved one would, also from the middle of a
+frame or of a disk access. The ROMs are not in the bytes (a state names the
+ones it was made with, others are refused). `m.state_hash()` is one number for the whole
+state, `m.state_diff(&mut other)` names what differs (`ram $0400: 20 -> 01`). For
+going back within one program a clone is much faster. Bytes load only into the
+version of the format that wrote them.
+
+**Input scripts.** `r65::input::Script::parse(text)?` reads what `--input` takes;
+`script.run_until(&mut m, clock)` runs the machine with it, `script.happened()` and
+`script.waiting()` tell what came and what did not.
+
 src/bin/c64run.rs is the longest example.
+
+## The explorer (`explore`)
+
+Can this level be won? What is the shortest way, and from where can it never be won any
+more? `explore` answers by running the program's own code for every input in every state
+it can reach. A short text file says how a step is made, what the player can do, which
+bytes make up a state, and what counts as won:
+
+```sh
+explore examples/explore/flat.txt
+```
+
+It works on one routine in flat memory (fast) or on the whole C64, and it checks the
+description too: a byte that matters but was left out is named. "Can't be reached" is said
+only after a complete search without such a byte, and a way to the goal is played through
+from the start before it is shown. [examples/explore](examples/explore/README.md) has a demo
+puzzle, `explore --help` prints the help, `r65::explore` is the same as a library.
 
 ## Not done yet
 
@@ -635,12 +742,14 @@ src/bin/c64run.rs is the longest example.
 
 GPL-2.0-or-later (`COPYING`). Parts of r65 are derived from GPL code: `src/sid.rs` (with
 `src/resid/`) and `src/sidsound.rs` from reSID, `src/psid.rs`, `src/vicdraw.rs`,
-`src/via.rs`, `src/drive1541.rs`, `src/gcr.rs`, `src/vicerand.rs`, `src/colorram.rs` and
-parts of `src/c64.rs` from VICE 3.10;
+`src/via.rs`, `src/drive1541.rs`, `src/gcr.rs`, `src/reu.rs`, `src/cart.rs`,
+`src/vicerand.rs`, `src/colorram.rs` and parts of `src/c64.rs` from VICE 3.10;
 `NOTICE` names the sources and their authors.
 
 The 6502 core is a port of py65, Copyright (c) 2008-2026, Mike Naberezny and
 contributors, BSD-3-Clause: see `LICENSE-py65` (and `reference/LICENSE.txt` for the
-vendored copy). That notice is kept.
+vendored copy). That notice is kept. `src/p64.rs` is translated from Benjamin Rosseaux's
+P64 reference implementation and `src/eapi.rs` holds Thomas Giesel's EasyFlash driver, both
+under the zlib licence; their notices are in the files and must stay there.
 
 No ROMs are included: the C64 and 1541 ROMs are read at run time from a VICE install.

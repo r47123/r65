@@ -98,6 +98,11 @@ pub struct Via {
     pub rose: Option<u64>,
 }
 
+crate::state::walk_fields!(Via {
+    regs, ifr, ier, tal, t1reload, t1zero, t1_pb7, t2cl, t2ch, t2zero, t2xx00, t2_irq_allowed, t1_alarm,
+    t2_zero_alarm, t2_underflow_alarm, oldpa, oldpb, ca2_out, cb2_out, irq, rose,
+});
+
 impl Default for Via {
     fn default() -> Self {
         Self::new()

@@ -35,7 +35,7 @@ fn generated(name: &str) -> bool {
 }
 
 /// Label names by address.
-#[derive(Default, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct Labels {
     exact: HashMap<u16, String>,
     sorted: Vec<(u16, String)>,
@@ -117,10 +117,34 @@ impl Labels {
         self.sorted.iter().find(|(_, n)| n == name).map(|&(a, _)| a)
     }
 
+    /// An address as c64run and the input scripts take it: `$c403` or `0xc403`; else a
+    /// label; else digits only are decimal (`49152`), but with a leading zero or a letter
+    /// four hex digits (`0810`, `c403`).
+    pub fn address(&self, text: &str) -> Option<u16> {
+        let hex = |h: &str| h.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u16::from_str_radix(h, 16).ok()).flatten();
+        let plain = text.replace('_', "");
+        if let Some(h) = plain.strip_prefix('$').or_else(|| plain.strip_prefix("0x")) {
+            return hex(h);
+        }
+        if let Some(a) = self.addr(text) {
+            return Some(a);
+        }
+        if !plain.is_empty() && plain.bytes().all(|b| b.is_ascii_digit()) && !(plain.len() == 4 && plain.starts_with('0')) {
+            return plain.parse().ok();
+        }
+        if plain.len() == 4 { hex(&plain) } else { None }
+    }
+
     /// The name of an address: its first label, but one the compiler made up (cc65's
     /// `L0193`, `__HEADER_LAST__`) only when it has no other.
     pub fn at(&self, addr: u16) -> Option<&str> {
         self.exact.get(&addr).map(String::as_str)
+    }
+
+    /// Every name of an address, in the order of the label file.
+    pub fn all_at(&self, addr: u16) -> impl Iterator<Item = &str> {
+        let from = self.sorted.partition_point(|&(a, _)| a < addr);
+        self.sorted[from..].iter().take_while(move |&&(a, _)| a == addr).map(|(_, n)| n.as_str())
     }
 
     /// Every labelled address with its name (as `at` gives it), in address order.
@@ -547,6 +571,27 @@ mod tests {
         (m, p)
     }
 
+    #[test]
+    fn addresses_by_every_name() {
+        let l = Labels::parse("main = $1000\nc0de = $2000\n").unwrap();
+        for (text, want) in [
+            ("main", 0x1000),
+            ("c0de", 0x2000), // the label, not the number
+            ("$c0de", 0xc0de),
+            ("0xc403", 0xc403),
+            ("c403", 0xc403),
+            ("0810", 0x0810),
+            ("2064", 2064),
+            ("49_152", 49152),
+            ("30", 30),
+        ] {
+            assert_eq!(l.address(text), Some(want), "{text}");
+        }
+        for bad in ["", "$", "65536", "$12345", "nix", "c40", "$+12", "+5", "abcde"] {
+            assert_eq!(l.address(bad), None, "{bad}");
+        }
+    }
+
     fn run(m: &mut C64, p: &mut Profiler, frames: u64) {
         while p.frames < frames {
             p.step(m);
@@ -562,6 +607,15 @@ mod tests {
 
     fn near(a: u64, b: u64, slack: u64) -> bool {
         a.abs_diff(b) <= slack
+    }
+
+    #[test]
+    fn every_name_of_an_address() {
+        let l = Labels::parse("main = $1000\nstart = $1000\nL1000 = $1000\nsub = $1010\n").unwrap().clone();
+        let all: Vec<&str> = l.all_at(0x1000).collect();
+        assert_eq!(all, ["main", "start", "L1000"]);
+        assert_eq!(l.all_at(0x1010).collect::<Vec<_>>(), ["sub"]);
+        assert_eq!(l.all_at(0x1001).count(), 0);
     }
 
     #[test]
