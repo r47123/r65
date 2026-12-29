@@ -5,7 +5,7 @@ by script, check its screen, memory, timing and sound, and get the same result a
 3.10 (x64sc). VICE stays the judge; r65 is for running thousands of checks that would
 take VICE hours.
 
-## Done (0.3.0)
+## Done (0.3.1)
 
 | Area | State | Pinned by |
 |---|---|---|

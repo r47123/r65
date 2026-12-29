@@ -1,23 +1,95 @@
 # r65
 
-A Rust port of [py65](https://github.com/mnaberez/py65)'s NMOS 6502 core
-(`py65/devices/mpu6502.py`). It aims to do exactly what py65 does, step by step:
-the same registers, the same cycle counts, and the same memory reads and writes
-in the same order, so memory-mapped I/O sees what it saw under py65. It runs about
-180 times faster. A switch (`Mpu::real_chip`) makes it behave as the chip itself does
-where py65 differs, and a small C64 around it (`c64run`) runs C64 programs headless,
-cycle for cycle as VICE does.
+**Test C64 programs automatically, without a window.** `c64run` is a headless Commodore 64 for
+the command line: it starts your program, moves the joystick by script, waits for the texts you
+expect, saves screenshots and says by its exit code whether everything came. A few seconds of
+play take about a tenth of a second.
 
-```rust
-use r65::Mpu;
-let mut mem = Box::new([0u8; 0x10000]);         // or any type that implements r65::Bus
-let mut mpu = Mpu::with_start_pc(&mut *mem, Some(0x0400));
-mpu.step(&mut *mem);                             // one instruction
-println!("{:04x} {}", mpu.pc, mpu.processor_cycles);
+![A small robot collects five stars, played by a script](docs/stars.gif)
+
+```sh
+c64run stars.prg --input play.in --until-text "WELL DONE!" --shot won.png
 ```
 
-`Bus` has `read(addr)` and `write(addr, value)`. Implement it to watch or redirect
-memory accesses, like py65's `ObservableMemory`.
+```
+ok   until "WELL DONE!": frame 125 (cycle 5405402)
+picture: won.png
+```
+
+The robot above is played by [`examples/c64-test/`](examples/c64-test/): a small game, a
+joystick script and a test you can copy.
+
+**Install** (Rust 1.88 or newer; there is nothing else to download but the C64 ROMs, which come
+with VICE, see the [quick start](#c64run-quick-start)):
+
+```sh
+cargo install --locked --git https://github.com/r47123/r65 --tag v0.3.1
+```
+
+**What you can do with it**
+
+- **Play by script:** joystick and keyboard, at a frame or when something happens
+  (`@"PRESS FIRE" joy2 fire`).
+- **Check:** texts on the screen, single bytes by their label, which voices sound.
+- **Look inside:** screenshots, sound as WAV, cycles per routine and frame, every write to an
+  address and the instruction that did it.
+- **Run the real thing:** PAL and NTSC, disks in a true 1541, cartridges, RAM expansions, SID
+  tunes.
+- **Search:** can this level be won, and what is the shortest way? [`explore`](#the-explorer-explore)
+  runs your game's own code to find out.
+- **Build on it:** the whole C64 is a [Rust library](#the-library-r65c64).
+
+Timing, picture and sound are modelled on VICE's x64sc and compared with it cycle by cycle, pixel
+by pixel and sample by sample. Of the 1,405 C64 tests in VICE's own test bench, 1,275 pass and 94
+fail; VICE's published results list the same 94 as failed for x64sc. 34 have no reference picture,
+2 were not run.
+
+## For AI coding agents
+
+An agent that writes C64 code can't see the screen. With `c64run` it can run its program, read the
+screen as text, look at a picture and get a clear pass or fail. To use it, paste this into your
+agent's instructions (`AGENTS.md` or the like):
+
+```markdown
+Test every change to the C64 program with `c64run` (it opens no window and asks nothing):
+
+    c64run game.prg --labels game.lbl --input play.in --until-text "GAME OVER" \
+           --expect lives=0 --text --shot end.png
+
+- Exit code: 0 all checks passed, 1 a check failed, 2 an error (wrong option, missing file or ROM).
+- `--text` prints the screen as text; look at `end.png` for graphics.
+- Input script, one line each: `60 joy2 right` (from frame 60), `90 joy2 -` (let go),
+  `@"PRESS FIRE" joy2 fire` (when that text appears), `+10 joy2 -` (10 frames later).
+  Wait for texts rather than guess frame numbers.
+- A wrong value in memory: `--watch lives` shows every write to it and the instruction that did it.
+- Too slow: `--profile game.lbl` gives the cycles of each routine per frame.
+- The same command gives the same result every time. `c64run --help` explains every option.
+```
+
+Labels come from your assembler or compiler: `acme -l game.lbl`, `cl65 -g -Ln game.lbl`, or the
+`.lbl` file Oscar64 writes.
+
+## A thousand futures of one moment
+
+![A thousand copies of one running game, each steered differently](docs/kayaks.gif)
+
+In the library, a running C64 is one value you can `clone()`. Here one moment of a small kayak
+game is copied 1,000 times, and every copy paddles at random: none reaches the finish. Let the
+paddlers look ahead, by trying each move on another copy first, and 60 of 100 do:
+
+![100 random kayaks beside 100 good players on the same river](docs/kayaks.jpg)
+
+The game and the program that made this are in [`examples/wildwasser/`](examples/wildwasser/).
+
+## Where it comes from
+
+r65 began as a Rust port of [py65](https://github.com/mnaberez/py65)'s 6502 core, and that core is
+still here for py65 users: the same steps, cycles and memory accesses, about 180 times faster
+([details](#the-6502-core)).
+
+It is written with an AI assistant and checked against the originals: VICE, py65 and recorded
+behaviour of the real chip. How, and how well, is in the tables below. Found a program that runs
+differently? Please open an issue, that is the most useful thing you can send.
 
 ## c64run quick start
 
@@ -37,6 +109,27 @@ the folder `R65_C64_ROMS` names (all four files); `R65_DRIVE_ROM` names the 1541
 its own. Debian's and Ubuntu's `vice` package comes without the ROMs: take them from the
 VICE source archive (`data/C64`, `data/DRIVES`) into `~/.local/share/vice`. The C64 part
 in detail: [The C64](#the-c64-c64run); as a library: [`r65::c64`](#the-library-r65c64).
+
+## The 6502 core
+
+A Rust port of [py65](https://github.com/mnaberez/py65)'s NMOS 6502 core
+(`py65/devices/mpu6502.py`). It aims to do exactly what py65 does, step by step:
+the same registers, the same cycle counts, and the same memory reads and writes
+in the same order, so memory-mapped I/O sees what it saw under py65. It runs about
+180 times faster. A switch (`Mpu::real_chip`) makes it behave as the chip itself does
+where py65 differs, and a small C64 around it (`c64run`) runs C64 programs headless,
+cycle for cycle as VICE does.
+
+```rust
+use r65::Mpu;
+let mut mem = Box::new([0u8; 0x10000]);         // or any type that implements r65::Bus
+let mut mpu = Mpu::with_start_pc(&mut *mem, Some(0x0400));
+mpu.step(&mut *mem);                             // one instruction
+println!("{:04x} {}", mpu.pc, mpu.processor_cycles);
+```
+
+`Bus` has `read(addr)` and `write(addr, value)`. Implement it to watch or redirect
+memory accesses, like py65's `ObservableMemory`.
 
 ## How close to py65
 
@@ -143,6 +236,8 @@ assert_eq!(dis.instruction_at(|a| mem[(a - 0xc000) as usize], 0xc000), (3, "JSR 
 | `src/input.rs` | input scripts (`c64run --input`): frames, and lines that wait for a text, an arrival or a read |
 | `src/vicdraw.rs` | the VIC's draw pipeline, cycle by cycle, as VICE's x64sc (`vicii-draw-cycle.c`) |
 | `src/explore.rs`, `src/bin/explore.rs` | the explorer: searches a program's states, see below |
+| `examples/c64-test/` | a small game with a joystick script and a test, to copy |
+| `examples/wildwasser/` | a kayak game and the program that plays a thousand copies of it |
 | `src/profile.rs` | cycles per routine per frame (`c64run --profile`), label files |
 | `src/sid.rs` | the SID: registers, envelopes, oscillators, combined waveforms, the data bus ($D41B, $D41C, which voices sound), and `Audio` for `--wav` |
 | `src/psid.rs` | `.sid` tunes (PSID/RSID): header, and VICE's PSID driver, started as vsid starts it |
@@ -751,5 +846,8 @@ contributors, BSD-3-Clause: see `LICENSE-py65` (and `reference/LICENSE.txt` for 
 vendored copy). That notice is kept. `src/p64.rs` is translated from Benjamin Rosseaux's
 P64 reference implementation and `src/eapi.rs` holds Thomas Giesel's EasyFlash driver, both
 under the zlib licence; their notices are in the files and must stay there.
+
+The kayak game in `examples/wildwasser/` is given to the public domain (CC0 1.0); the programs around
+it have r65's licence. See its README.
 
 No ROMs are included: the C64 and 1541 ROMs are read at run time from a VICE install.

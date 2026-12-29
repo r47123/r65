@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+Documentation and examples; the emulator, `c64run`, `explore` and the library are those of 0.3.0.
+
+- The README begins with what `c64run` is for, a one-line install and a block to paste into
+  the instructions of an AI coding agent.
+- `examples/c64-test/`: a small game, a joystick script and a test to copy.
+- `examples/wildwasser/`: one moment of a kayak game, copied 1,000 times and steered
+  differently in every copy.
+
 ## 0.3.0
 
 More machines, the expansion port, copy-protected disks, and a search through a program's

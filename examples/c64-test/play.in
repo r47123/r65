@@ -1,0 +1,7 @@
+# frames after the program start: walk right, jump for the stars in the air
+30 joy2 right
+50 joy2 right+fire
+54 joy2 right
+90 joy2 right+fire
+94 joy2 right
+140 joy2 -
