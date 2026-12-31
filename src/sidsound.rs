@@ -652,7 +652,18 @@ pub struct Filter {
     noise_index: usize,
 }
 
+crate::state::walk_fields!(Filter {
+    fc, res, filt, mode, vol, fixed_volume, vol_reg, voice_mask, sum, mix, vhp, vbp, vbp_x, vbp_vc,
+    vlp, vlp_x, vlp_vc, ve, v1, v2, v3, vddt_vw_2, vw_bias, n_dac, n_vgt, noise, noise_index,
+} skip {
+    t, model, // `Audio` makes the filter with them
+});
+
 impl Filter {
+    pub(crate) fn model(&self) -> Model {
+        self.model
+    }
+
     /// As VICE sets it up: the chip, voices 1-3 connected (EXT IN not), no input, the
     /// filter on, its bias (6581 500 mV, 8580 0 mV, VICE's defaults).
     ///
@@ -884,6 +895,8 @@ pub struct ExternalFilter {
     vhp: i32,
 }
 
+crate::state::walk_fields!(ExternalFilter { vlp, vhp });
+
 const W0LP_1_S7: i32 = 12; // int(1e-6/(1e-6+1e4*1e-9)*(1 << 7) + 0.5)
 const W0HP_1_S17: i32 = 13; // int(1e-6/(1e-6+1e3*1e-5)*(1 << 17) + 0.5)
 
@@ -939,7 +952,14 @@ pub struct Resampler {
     fir_n: usize,
     fir_res: usize,
     scale_factor: i32,
+    pub(crate) clock_hz: u32,
 }
+
+crate::state::walk_fields!(Resampler {
+    sample_offset, until_next, ring, index,
+} skip {
+    cycles_per_sample, fir, fir_n, fir_res, scale_factor, clock_hz, // from `with_clock`
+});
 
 impl Resampler {
     /// As VICE asks for it: `set_sampling_parameters(985248, SAMPLE_RESAMPLE, rate,
@@ -995,6 +1015,7 @@ impl Resampler {
             fir_n,
             fir_res,
             scale_factor: if model == Model::Mos8580 { 5 } else { 3 },
+            clock_hz,
         }
     }
 

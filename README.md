@@ -23,7 +23,7 @@ joystick script and a test you can copy.
 with VICE, see the [quick start](#c64run-quick-start)):
 
 ```sh
-cargo install --locked --git https://github.com/r47123/r65 --tag v0.3.1
+cargo install --locked --git https://github.com/r47123/r65 --tag v0.4.0
 ```
 
 **What you can do with it**
@@ -33,10 +33,15 @@ cargo install --locked --git https://github.com/r47123/r65 --tag v0.3.1
 - **Check:** texts on the screen, single bytes by their label, which voices sound.
 - **Look inside:** screenshots, sound as WAV, cycles per routine and frame, every write to an
   address and the instruction that did it.
-- **Run the real thing:** PAL and NTSC, disks in a true 1541, cartridges, RAM expansions, SID
+- **Run the real thing:** PAL and NTSC, disks in a true 1541 (and changing them), cartridges, RAM expansions, SID
   tunes.
 - **Search:** can this level be won, and what is the shortest way? [`explore`](#the-explorer-explore)
-  runs your game's own code to find out.
+  runs your game's own code to find out. Too many states to try them all? `explore --best` plays on
+  from the best moments and keeps the best way it finds.
+- **Ask backwards:** why is this pixel red, and which instruction put that value there?
+  [`c64back`](#asking-backwards-c64back) goes back through a run to the cause.
+- **Save and go on:** `--save-state` keeps the whole machine, `--load-state` runs on exactly as the
+  first run would have.
 - **Build on it:** the whole C64 is a [Rust library](#the-library-r65c64).
 
 Timing, picture and sound are modelled on VICE's x64sc and compared with it cycle by cycle, pixel
@@ -236,6 +241,8 @@ assert_eq!(dis.instruction_at(|a| mem[(a - 0xc000) as usize], 0xc000), (3, "JSR 
 | `src/input.rs` | input scripts (`c64run --input`): frames, and lines that wait for a text, an arrival or a read |
 | `src/vicdraw.rs` | the VIC's draw pipeline, cycle by cycle, as VICE's x64sc (`vicii-draw-cycle.c`) |
 | `src/explore.rs`, `src/bin/explore.rs` | the explorer: searches a program's states, see below |
+| `src/explore/best.rs` | `explore --best`: many versions, the best moments kept |
+| `src/back.rs`, `src/bin/c64back.rs` | asks a run backwards: who wrote a byte, where a value came from, what a pixel is made of, see below |
 | `examples/c64-test/` | a small game with a joystick script and a test, to copy |
 | `examples/wildwasser/` | a kayak game and the program that plays a thousand copies of it |
 | `src/profile.rs` | cycles per routine per frame (`c64run --profile`), label files |
@@ -249,8 +256,12 @@ assert_eq!(dis.instruction_at(|a| mem[(a - 0xc000) as usize], 0xc000), (3, "JSR 
 | `src/cart.rs`, `src/eapi.rs` | cartridges from .crt files and memory expansions; the EasyFlash's flash driver by Thomas Giesel, its notice in the file |
 | `tests/foundation.rs` | `Mpu::call`, running for a length, the write log, saved states (loaded in the middle of a frame, and with the drive loading and saving), scripts that wait |
 | `tests/explore.rs`, `examples/explore/` | the explorer on its demo puzzle, with its mistakes put in on purpose |
+| `tests/best.rs` | `explore --best` on both demo programs: the way replayed, the same with any number of threads, on from saved machines |
+| `tests/back.rs` | programs with one planted mistake each, whose instruction has to be named; 400 random questions against a complete log; a colourful picture, every 37th pixel explained and compared with what the VIC used |
 | `tests/screen.rs` | split screens, bitmaps, patterns, and c64run's options: pokes, address names, dropped frames, the run over time, the input log; `tools/frame-diff.py` |
-| `tests/drive.rs` | directory, LOAD, SAVE through the drive, and a whole LOAD pinned to VICE's cycles |
+| `tests/drive.rs` | directory, LOAD, SAVE through the drive, a whole LOAD pinned to VICE's cycles, and disks changed at any moment |
+| `tests/commands.rs` | the three programs as they are called: answers on programs of a few bytes, limits, refusals, what is never written over |
+| `tests/states.rs` | `c64run --save-state` and `--load-state`: runs in one go against the same runs cut in two |
 | `src/sidsound.rs` | the SID's analogue side ported from reSID (VICE 3.10): DACs, filter, mixer, external filter, resampler |
 | `src/resid/` | reSID's sampled combined waveforms of real chips (GPL-2+, see its README) |
 | `reference/` | py65 vendored unchanged (BSD-3), the generator's and oracle's default source |
@@ -462,10 +473,10 @@ Worth knowing when using it (`c64run --help` has the rest):
 - **Input that waits.** A line can begin with what it waits for instead of a frame:
   `@"PRESS FIRE" joy2 fire` (that is on the screen), `@main_loop:3 joy2 left` (the CPU
   comes to a label or address for the third time), `@read:$dc00:50 joy2 right` (just before
-  the 50th read of a chip register). `+5 joy2 -` comes 5 frames after the line above, also
-  when that one waited. The `@` lines wait for each other in their order. The report gives
+  the 50th read of a chip register). `+5 joy2 -` comes 5 frames after the line above
+  (in the same `--input`), also when that one waited. The `@` lines wait for each other in their order. The report gives
   the frame and cycle of each, and names one that never came. Several `--input` add up to
-  one script.
+  one script, of 16 MB at most.
 - **`--watch ADDR[:COUNT]`** (or a label) lists every write to these addresses: old and new
   value, clock, frame, raster line, cycle and the instruction's address. Writes to a chip
   are marked `(io)`, those to the RAM under it are not.
@@ -721,8 +732,65 @@ decode (and cleared where it is written good again).
 place and strength), as copy-protected disks need them. Both turn under the 16 MHz
 simulation from the start, as in VICE; like VICE, r65 takes a .g64 track's density from its length and
 not from the file's speed zones. What is written goes back into a .g64; .p64 images are
-only read (`--disk-out` refuses them). Writes to a track the image has no room for are not
+only read (`--disk-out` refuses one that is in the drive at the end, `--disks-out` any). Writes to a track the image has no room for are not
 kept, as in VICE; `--disk-out` says which.
+
+A `disk FILE` line in an `--input` script changes the disk while the program runs, for games
+on several disks or with a save disk; `disk -` takes it out:
+
+```
+@"INSERT SIDE 2" disk side2.d64
++100 keys space
++5 keys -
+```
+
+The change takes as long as in VICE: the drive's light barrier sees the old disk leave and
+the new one come, and only after 1.8 s (about 90 frames) can the new one be read. A program
+that loads sooner gets the error it gets in VICE. What was written on a disk is on it when it
+comes back later in the run; the files themselves are not written to. `--disks-out DIR`
+writes every disk of the run, as it is at the end, under its file's name into DIR.
+
+Nothing is written over what the run reads: a result (`--shot`, `--save-state`, `--disks-out` …)
+that would go into one of its files, also by a link, or into the same file as another result,
+is refused before the run, or at the latest as it is written (then with exit code 2; what was
+written before stays). A picture of `--shots-every` doesn't go through a link. Two may be named on purpose: the only disk of a run with
+`--disk-out`, and the loaded state with `--save-state`. A saved state holds its disks' names
+exactly as they were written: a path with folders is in it with them, so to pass a state on,
+name the disk without its folder. After `--load-state` no result goes over a file
+that has such a disk's name and is there already; for a second run into the same folder,
+take the first one's files away or name another folder.
+
+Compared with VICE 3.10 (`attach` and `detach` in its monitor) for eleven changes, early and
+late, after a LOAD and after a SAVE, and three with .g64 images: the clock of every interrupt
+in the drive is the same (`tests/drive.rs` pins the ends of the eleven). `tools/vice-input.py`
+cannot repeat a run with `disk` lines (VICE's binary monitor has no command for it) and says so.
+
+**Going on from a saved state.** `--save-state FILE` writes the whole machine at the end of a
+run, `--load-state FILE` in place of a program goes on from there. A long way into a game is
+run once, and many versions of what comes next start from it:
+
+```sh
+c64run game.prg --input way_in.txt --frames-after-start 9000 --save-state level5.state
+c64run --load-state level5.state --input '10 joy2 fire;40 joy2 left' --frames-after-start 300 --shot a.png
+c64run --load-state level5.state --input '10 joy2 right' --frames-after-start 300 --shot b.png
+```
+
+- **Frames count from the load**, for everything that otherwise counts from the program start
+  (`--input`, `--until-text`, `--shots-every`, `--seconds`, `--frames-after-start` …). `--cycles`
+  and `--frames` still count from power-on. To compare a run in two parts with one in one go,
+  use `--cycles`: a limit is passed by the last instruction (or a long transfer of the RAM
+  expansion), and the frames of the second part count from there.
+- **The machine is what it was:** model, cartridge, RAM expansion, seed, the drive in the
+  middle of what it does, all disks of the run with what was written on them. Options that say
+  what the machine is are refused with a load. `disk` lines go on working; a disk
+  the state knows is taken as it was left, not from its file.
+- An input script's place is not in the state; held keys and joysticks are.
+- A run cut in two is the same run: `tests/states.rs` compares the saved bytes, the picture, the
+  RAM and the sound (`--wav` in both parts gives the two pieces of the one recording, with the
+  first part's `--mute`) on
+  four machines, with a cartridge, and with a disk being written, changed and read.
+- A state fits the r65 version and the ROMs it was made with; others are refused with a
+  sentence, and so are files over 256 MB. It holds the program's memory and the disks: don't pass on what you may not pass on.
 
 The CIAs' time-of-day clocks are VICE's: a mains tick every 1/50 s on VICE's schedule
 (including its habit of handling a tick that falls into a badline stall only when the
@@ -777,6 +845,11 @@ print!("{}", m.screen_text());
 m.save_png(std::path::Path::new("shot.png"))?;     // VICE's screenshot size and colours
 ```
 
+An input script that changes disks (`Script::changes_disks`) needs a drive in the machine
+(`m.bus.drive`, `drive1541::Drive1541`), and its images read before the first step:
+`script.read_disks(&mut m, first, |name| std::fs::read(name)...)`, where `first` is the name
+of the disk that is in the drive already.
+
 `m.bus.peek_bank(Bank::Io, addr)` reads a chip whatever $01 says (its registers as they
 stand; `m.bus.read_copy_bank` as a read would see them), `m.reset_cpu()` resets the CPU
 with the machine keeping time (not the chips: no reset button yet), `m.watch` collects
@@ -801,8 +874,10 @@ stack is an error with the address. Any `Bus` will do, a plain `[u8; 65536]` too
 **States as data.** `m.save_state()` gives bytes, `C64::load_state(&bytes, Roms::find()?)`
 a machine that runs on exactly as the saved one would, also from the middle of a
 frame or of a disk access. The ROMs are not in the bytes (a state names the
-ones it was made with, others are refused). `m.state_hash()` is one number for the whole
-state, `m.state_diff(&mut other)` names what differs (`ram $0400: 20 -> 01`). For
+ones it was made with, others are refused). While sound is recorded (`start_audio`) the
+recorder's filter is in them, not the samples so far. `m.state_hash()` is one number for the
+machine's state, `m.state_diff(&mut other)` names what differs (`ram $0400: 20 -> 01`); the
+sound recorder is in neither. For
 going back within one program a clone is much faster. Bytes load only into the
 version of the format that wrote them.
 
@@ -828,6 +903,54 @@ description too: a byte that matters but was left out is named. "Can't be reache
 only after a complete search without such a byte, and a way to the goal is played through
 from the start before it is shown. [examples/explore](examples/explore/README.md) has a demo
 puzzle, `explore --help` prints the help, `r65::explore` is the same as a library.
+
+Too many states to see them all? `explore --best` tries versions instead: each goes on from a
+kept moment with inputs by dice, and the best moments by your `score` line are where the next
+ones begin. It can start from a machine saved with `c64run --save-state`, steps can last a
+varying number of frames, and the way found is an input script, played again from the start
+and compared before it is shown. What it does not find may still be there: it says so.
+
+```sh
+explore examples/explore/best.txt --best --script way.in
+```
+
+## Asking backwards (`c64back`)
+
+`c64back` takes c64run's program, disk, input and machine options, runs to the same end and then answers
+questions about the way there:
+
+```sh
+cargo build --release --bin c64back
+target/release/c64back game.prg --labels game.lbl --frames-after-start 300 -c "pixel 100,50; from #1"
+target/release/c64back game.prg --input play.in      # asks for commands: `help` lists them
+```
+
+| Question | Answer |
+|---|---|
+| `pixel 100,50` | which layer it shows (border, sprite, text or bitmap), and each byte and register that made it so, as the VIC had it in that cycle, with the instruction that wrote it |
+| `who $0400 5` | the last five writes to a byte: instruction, label, frame, line, cycle, old and new value (`INC` and its like write twice, which counts as one) |
+| `from $0400`, `from a`, `from #3` | where the value came from, step by step, back to a constant, a loaded byte, a chip or a transfer of the RAM expansion |
+| `stack` | the bytes on the stack, and who pushed each |
+| `go f120`, `back`, `forward`, `visit ADDR`, `next ADDR` | another moment: a frame, one instruction, the last or next time an address ran |
+| `trace 20`, `regs`, `peek`, `disasm`, `text`, `shot FILE.png` | what ran before it, and the machine as it was |
+
+`from` goes on while one thing that varies leads to the next. Where two or more go in (`ADC` of two variables)
+it says so, lists them with numbers, and `from #n` follows one. A table's index counts when the value read
+is itself constant. It doesn't follow decisions: that a branch was taken or a routine not called is never
+named as a cause. `trace` and `visit` help there. The other limits: code that a program
+puts in place and later changes with the very same store instruction can be taken for unchanged, writes in the 1541's own memory aren't
+recorded, a chip's input ("read from the chip: a CIA timer") is an end, so is what a transfer brought from the RAM expansion, a script's
+`@read` line that changes the very byte being read is seen a moment too early or too late, and a run that jams is
+recorded up to the JAM. Lists end at 65,536 lines.
+
+Every answer is checked against the machine where that is possible: a part of a pixel whose byte, found by going
+back, is not the byte the VIC used is marked as such (`"fits": false`;
+`"checked": false` where there was nothing to compare with). `--json` gives one object a line, always with
+`answer` (its kind) and `text`, and nothing else.
+
+Nothing is slowed down when nobody asks. A recording keeps the machine every few frames (up to 240 of
+them, 120 with a drive; 150 to 250 MB at most; with a large RAM expansion or many disks fewer, up to about 1 GB) and runs the piece in question again. As a library: `r65::back`,
+`Recording` for the answers as data and `Session` for the commands.
 
 ## Not done yet
 

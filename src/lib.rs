@@ -9,11 +9,14 @@
 
 pub mod addressing;
 pub mod assembler;
+pub mod back;
 pub mod c64;
 pub mod cart;
 mod colorram;
 pub mod drive1541;
 pub mod explore;
+#[doc(hidden)]
+pub mod files;
 pub mod gcr;
 pub mod input;
 pub mod nmos;

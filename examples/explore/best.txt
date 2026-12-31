@@ -1,0 +1,13 @@
+# LOCK, by trying: explore --best examples/explore/best.txt
+program lock.prg
+labels  lock.txt
+machine c64
+start   main_loop:10
+step    frames 1-12
+input   wait:
+input   press: joy2 fire for 2 / joy2 - for 2
+goal    bolts = 3
+lose    tries = 0
+# what is worth going on from: many bolts, then many tries left
+score   100*bolts + 10*tries
+keep    bolts, tries, hand/4

@@ -20,6 +20,9 @@ use crate::{Bus, Mpu, tables};
 use std::path::Path;
 use std::time::Instant;
 
+mod best;
+pub use best::{Best, BestLimits, Replay, Turn, best};
+
 // ---- the description ----------------------------------------------------------------
 
 /// A byte: a number, or what stands at an address.
@@ -66,6 +69,8 @@ struct Input {
     when: Condition,
     /// Each part: its actions, then the step once.
     parts: Vec<Vec<Act>>,
+    /// `for N-M`: how long that part's step is.
+    frames: Vec<Option<(u32, u32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +79,8 @@ enum Stride {
     Call { at: u16, until: Condition, max: u32 },
     /// Run to the `times`th arrival.
     To { at: u16, times: u32 },
+    /// So many frames; from-to: [`best`] throws dice for each step.
+    Frames(u32, u32),
 }
 
 /// A description file, read.
@@ -86,6 +93,8 @@ pub struct Description {
     setup: Vec<Act>,
     start: Option<(u16, u32)>,
     start_script: String,
+    /// A saved machine, in place of program, play and start.
+    load: Option<Vec<u8>>,
     stride: Stride,
     inputs: Vec<Input>,
     /// The bytes that make up a state.
@@ -96,8 +105,21 @@ pub struct Description {
     ignored: Vec<u16>,
     goal: Condition,
     lose: Condition,
+    /// As written, one for each alternative of `lose`.
+    lose_names: Vec<String>,
+    /// For [`best`]: what adds up to the score, and the kinds of moments to keep one of each.
+    score: Vec<(best::Expr, Condition)>,
+    keep: Vec<best::Expr>,
     /// Cycles one call, or one way to the next arrival, may take.
     cycles: u64,
+    /// The bytes `step call … until changes` compares, in order, none twice.
+    watched: Vec<(u16, u32)>,
+}
+
+/// A file no bigger than what it can be.
+fn read_up_to(p: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let v = crate::files::read(p, max, "").map_err(|e| e.to_string())?;
+    if v.len() as u64 > max { Err(format!("more than {max} bytes, too big")) } else { Ok(v) }
 }
 
 /// A label or number, with `+N`: `lv_start+2`.
@@ -109,7 +131,7 @@ fn address(text: &str, labels: &Labels) -> Result<u16, String> {
     if let Some((l, n)) = t.rsplit_once('+')
         && let (Some(a), Some(n)) = (labels.address(l.trim()), number(n))
     {
-        return u16::try_from(a as u32 + n).map_err(|_| format!("{t} is past $ffff"));
+        return u16::try_from(a as u64 + n as u64).map_err(|_| format!("{t} is past $ffff"));
     }
     Err(format!("no label or address: {t:?}"))
 }
@@ -178,13 +200,26 @@ fn condition(text: &str, labels: &Labels) -> Result<Condition, String> {
     text.split('|').map(|all| all.split('&').map(test).collect()).collect()
 }
 
+/// `N` or `N-M` frames.
+fn frames(text: &str) -> Result<(u32, u32), String> {
+    let (lo, hi) = text.split_once('-').unwrap_or((text, text));
+    match (number(lo), number(hi)) {
+        (Some(lo), Some(hi)) if 0 < lo && lo <= hi && hi <= 100_000 => Ok((lo, hi)),
+        _ => Err(format!("no number of frames (N, or N-M): {text:?}")),
+    }
+}
+
 fn word(s: &str) -> (&str, &str) {
     let s = s.trim();
     s.split_once(char::is_whitespace).map_or((s, ""), |(a, b)| (a, b.trim()))
 }
 
 fn act(text: &str, labels: &Labels) -> Result<Act, String> {
-    let (verb, rest) = word(text);
+    let (mut verb, mut rest) = word(text);
+    // `a=1` as well as `a = 1`
+    if let Some((r @ ("a" | "x" | "y"), _)) = verb.split_once('=') {
+        (verb, rest) = (r, text.trim()[1..].trim());
+    }
     Ok(match verb {
         "poke" => {
             let (l, r) = rest.split_once('=').ok_or("poke wants ADDR=VALUE[,VALUE] or ADDR+=VALUE")?;
@@ -209,7 +244,10 @@ fn act(text: &str, labels: &Labels) -> Result<Act, String> {
             let v = rest.strip_prefix('=').ok_or("a register wants: a = VALUE")?;
             Act::Register(verb.chars().next().unwrap(), value(v, labels)?)
         }
-        _ => Act::Device(crate::input::parse_action(text, labels)?),
+        _ => match crate::input::parse_action(text, labels)? {
+            crate::input::Action::Disk(_) => return Err("the explorer has no drive to change disks in".into()),
+            a => Act::Device(a),
+        },
     })
 }
 
@@ -224,6 +262,7 @@ impl Description {
             setup: vec![],
             start: None,
             start_script: String::new(),
+            load: None,
             stride: Stride::Call { at: 0, until: vec![], max: 1 },
             inputs: vec![],
             state: vec![],
@@ -232,7 +271,11 @@ impl Description {
             ignored: vec![],
             goal: vec![],
             lose: vec![],
+            lose_names: vec![],
+            score: vec![],
+            keep: vec![],
             cycles: 100_000,
+            watched: vec![],
         };
         let lines: Vec<(usize, &str, &str)> = text
             .lines()
@@ -241,20 +284,29 @@ impl Description {
             .filter(|(_, l)| !l.trim().is_empty())
             .map(|(n, l)| (n, word(l).0, word(l).1))
             .collect();
+        // (`type READY for 1` is a text there where no part has a length)
+        let step_frames = lines.iter().any(|l| l.1 == "step" && word(l.2).0 == "frames");
         // labels first, wherever they stand
         for &(n, key, rest) in lines.iter().filter(|l| l.1 == "labels") {
             let err = |e: String| format!("line {n}: {key} {rest}: {e}");
-            let text = std::fs::read_to_string(folder.join(rest)).map_err(|e| err(e.to_string()))?;
-            d.labels = Labels::parse(&text).map_err(err)?;
+            let text = read_up_to(&folder.join(rest), 16_000_000).map_err(err)?;
+            d.labels = Labels::parse(&String::from_utf8_lossy(&text)).map_err(err)?;
         }
         let mut stride = None;
         let mut limit = false;
         for &(n, key, rest) in &lines {
             let err = |e: String| format!("line {n}: {key} {rest}: {e}");
-            d.line(key, rest, folder, &mut stride, &mut limit).map_err(err)?;
+            d.line(key, rest, folder, step_frames, &mut stride, &mut limit).map_err(err)?;
         }
         d.stride = stride.ok_or("no step line")?;
-        if d.programs.is_empty() {
+        if d.load.is_some() {
+            if !d.whole_machine {
+                return Err("load needs: machine c64".into());
+            }
+            if !d.programs.is_empty() || d.start.is_some() || !d.start_script.is_empty() {
+                return Err("load takes the place of program, play and start".into());
+            }
+        } else if d.programs.is_empty() {
             return Err("no program line".into());
         }
         if d.inputs.is_empty() {
@@ -263,17 +315,20 @@ impl Description {
         if d.goal.is_empty() {
             return Err("no goal line".into());
         }
-        if let Stride::To { .. } = d.stride
+        if let Stride::To { .. } | Stride::Frames(..) = d.stride
             && !d.whole_machine
         {
-            return Err("step to ADDR needs: machine c64".into());
+            return Err("step to ADDR and step frames N need: machine c64".into());
+        }
+        if !matches!(d.stride, Stride::Frames(..)) && d.inputs.iter().any(|i| i.frames.iter().any(|f| f.is_some())) {
+            return Err("a part of an input lasts `for N` frames only with: step frames N".into());
         }
         if d.whole_machine {
-            if !matches!(d.stride, Stride::To { .. }) {
-                return Err("machine c64 needs: step to ADDR".into());
+            if matches!(d.stride, Stride::Call { .. }) {
+                return Err("machine c64 needs: step to ADDR, or step frames N".into());
             }
-            if d.start.is_none() {
-                return Err("machine c64 needs: start ADDR[:N]".into());
+            if d.start.is_none() && d.load.is_none() {
+                return Err("machine c64 needs: start ADDR[:N], or load FILE".into());
             }
             if d.auto {
                 return Err("state auto works in flat memory only".into());
@@ -293,27 +348,33 @@ impl Description {
         } else if d.start.is_some() || !d.start_script.is_empty() {
             return Err("start and play need: machine c64 (in flat memory: setup)".into());
         }
-        if d.state.is_empty() && !d.auto {
-            return Err("no state line".into());
+        if d.state.is_empty() && !d.auto && d.score.is_empty() {
+            return Err("no state line (for --best: no score line)".into());
         }
         let changes = |c: &Condition| c.iter().flatten().any(|t| matches!(t, Test::Changes(..)));
-        if changes(&d.goal) || changes(&d.lose) || d.inputs.iter().any(|i| changes(&i.when)) {
+        if changes(&d.goal) || changes(&d.lose) || d.score.iter().any(|s| changes(&s.1)) || d.inputs.iter().any(|i| changes(&i.when)) {
             return Err("changes belongs into: step call … until".into());
         }
         let state = Marks::of(&d.state);
         if let Some(a) = d.ignored.iter().find(|&&a| state.has(a)) {
             return Err(format!("{} is both state and ignore", d.name(*a)));
         }
+        d.watched = d.watched();
         Ok(d)
     }
 
     fn line(
-        &mut self, key: &str, rest: &str, folder: &Path, stride: &mut Option<Stride>, limit: &mut bool,
+        &mut self, key: &str, rest: &str, folder: &Path, step_frames: bool, stride: &mut Option<Stride>, limit: &mut bool,
     ) -> Result<(), String> {
         let labels = &self.labels;
         match key {
             "labels" => {}
-            "program" => self.programs.push(std::fs::read(folder.join(rest)).map_err(|e| e.to_string())?),
+            "program" => {
+                if self.programs.len() == 256 {
+                    return Err("more than 256 programs".into());
+                }
+                self.programs.push(read_up_to(&folder.join(rest), 65_538)?)
+            }
             "machine" => {
                 self.whole_machine = match rest {
                     "flat" => false,
@@ -331,6 +392,24 @@ impl Description {
             "setup" => {
                 let a = act(rest, labels)?;
                 self.setup.push(a);
+            }
+            "load" => {
+                if self.load.is_some() {
+                    return Err("a second load".into());
+                }
+                self.load = Some(read_up_to(&folder.join(rest), crate::state::MAX_BYTES)?);
+            }
+            "score" => {
+                let (e, when) = match rest.split_once(" when ") {
+                    Some((e, c)) => (e, condition(c, labels)?),
+                    None => (rest, vec![]),
+                };
+                let e = best::Expr::parse(e, labels)?;
+                self.score.push((e, when));
+            }
+            "keep" => {
+                let e = best::Expr::parse_list(rest, labels)?;
+                self.keep.extend(e);
             }
             "start" => {
                 self.start = Some(counted(rest, labels)?);
@@ -361,7 +440,11 @@ impl Description {
                         let (at, times) = counted(rest, labels)?;
                         Stride::To { at, times }
                     }
-                    _ => return Err("step call ADDR [until CONDITION [max N]], or step to ADDR[:N]".into()),
+                    "frames" => {
+                        let (lo, hi) = frames(rest)?;
+                        Stride::Frames(lo, hi)
+                    }
+                    _ => return Err("step call ADDR [until CONDITION [max N]], step to ADDR[:N], or step frames N[-M]".into()),
                 });
             }
             "input" => {
@@ -380,11 +463,19 @@ impl Description {
                 if self.inputs.len() == 1 << 16 {
                     return Err("more than 65536 inputs".into());
                 }
-                let parts = acts
-                    .split(" / ")
-                    .map(|p| p.split(';').filter(|a| !a.trim().is_empty()).map(|a| act(a, labels)).collect())
-                    .collect::<Result<_, _>>()?;
-                self.inputs.push(Input { name, when, parts });
+                let (mut parts, mut lasts) = (vec![], vec![]);
+                let typed = |a: &str| word(a.rsplit(';').next().unwrap_or("")).0 == "type";
+                for p in acts.split(" / ") {
+                    // `joy2 fire for 4-8`
+                    let (p, last) = match p.trim_end().rsplit_once("for ") {
+                        // (not the end of a text: `type "for 1"`)
+                        Some((a, n)) if (step_frames || !typed(a)) && !n.contains('"') && (a.is_empty() || a.ends_with(char::is_whitespace)) && n.starts_with(|c: char| c.is_ascii_digit()) => (a, Some(frames(n)?)),
+                        _ => (p, None),
+                    };
+                    lasts.push(last);
+                    parts.push(p.split(';').filter(|a| !a.trim().is_empty()).map(|a| act(a, labels)).collect::<Result<_, _>>()?);
+                }
+                self.inputs.push(Input { name, when, parts, frames: lasts });
             }
             "state" if rest == "auto" => self.auto = true,
             "state" | "ignore" => {
@@ -396,12 +487,15 @@ impl Description {
                 }
             }
             "goal" => self.goal.extend(condition(rest, labels)?),
-            "lose" => self.lose.extend(condition(rest, labels)?),
+            "lose" => {
+                self.lose.extend(condition(rest, labels)?);
+                self.lose_names.extend(rest.split('|').map(|t| t.trim().to_string()));
+            }
             "cycles" => {
                 self.cycles = number(rest).filter(|&n| n > 0).ok_or("wants a number")? as u64;
                 *limit = true;
             }
-            _ => return Err("not one of: program labels machine cpu setup start play step input state ignore goal lose cycles".into()),
+            _ => return Err("not one of: program labels machine cpu setup load start play step input state ignore goal lose score keep cycles".into()),
         }
         Ok(())
     }
@@ -561,17 +655,26 @@ struct World<'d> {
     d: &'d Description,
     m: Machine,
     before: Vec<u8>,
+    /// Flat memory at the start, for [`best`]'s saved moments.
+    origin: std::sync::Arc<Vec<u8>>,
+    /// Frames each part of the last step really took: a transfer of the RAM expansion halts
+    /// the CPU, also past the frame where a part should end.
+    lasted: Vec<u32>,
+    /// How many parts of its input that was.
+    played: usize,
 }
 
 impl<'d> World<'d> {
     fn new(d: &'d Description) -> Result<World<'d>, String> {
         if d.whole_machine {
             let roms = Roms::find().map_err(|e| e.to_string())?;
-            let mut m = C64::new(roms.clone());
-            m.autostart_like_vice(&d.programs[0])?;
-            let mut script = Script::parse_with(&d.start_script, false, &d.labels)?;
-            let (at, n) = d.start.unwrap();
-            script.wait_for_arrival(at, n as u64);
+            let (mut m, mut script) = d.power_on(&d.start_script, &roms)?;
+            if script.changes_disks() {
+                return Err("the explorer has no drive to change disks in".into());
+            }
+            if let Some((at, n)) = d.start {
+                script.wait_for_arrival(at, n as u64);
+            }
             let end = m.bus.clock + 600 * 50 * CYCLES_PER_FRAME;
             loop {
                 script.poll(&mut m);
@@ -585,7 +688,7 @@ impl<'d> World<'d> {
                 }
                 m.step();
             }
-            if !script.done() {
+            if d.load.is_none() && !script.done() {
                 return Err("the start comes before the last line of play".into());
             }
             let mut w = World {
@@ -598,6 +701,9 @@ impl<'d> World<'d> {
                     roms,
                 })),
                 before: vec![],
+                origin: Default::default(),
+                lasted: vec![],
+                played: 0,
             };
             w.acts(&d.setup, SETUP_CYCLES)?;
             if let Machine::Whole(w) = &mut w.m {
@@ -626,7 +732,7 @@ impl<'d> World<'d> {
             edge: 0,
             made: vec![],
         };
-        let mut w = World { d, m: Machine::Flat(Box::new(f)), before: vec![] };
+        let mut w = World { d, m: Machine::Flat(Box::new(f)), before: vec![], origin: Default::default(), lasted: vec![], played: 0 };
         w.acts(&d.setup, SETUP_CYCLES).map_err(|e| format!("setup: {e}"))?;
         if let Machine::Flat(f) = &mut w.m {
             f.log.clear();
@@ -685,11 +791,12 @@ impl<'d> World<'d> {
                 Test::Changes(a, n) => {
                     let mut i = 0;
                     // where this test's bytes lie in `before`
-                    for t in self.d.watched() {
-                        if t == (a, n) {
+                    for &(b, m) in &self.d.watched {
+                        if a >= b && a as u32 - (b as u32) < m {
+                            i += (a - b) as usize;
                             break;
                         }
-                        i += t.1 as usize;
+                        i += m as usize;
                     }
                     (0..n).any(|k| self.peek((a as u32 + k) as u16) != self.before[i + k as usize])
                 }
@@ -764,16 +871,28 @@ impl<'d> World<'d> {
 
     /// One step with an input, from where the machine stands.
     fn step(&mut self, input: usize) -> Result<(), String> {
+        self.step_with(input, |(shortest, _)| shortest)
+    }
+
+    /// The same; `frames` says how long a part is that may last from-to frames. Where the
+    /// goal or a loss comes before the last part, the step ends there.
+    fn step_with(&mut self, input: usize, mut frames: impl FnMut((u32, u32)) -> u32) -> Result<(), String> {
         let d = self.d;
         if let Machine::Flat(f) = &mut self.m {
             f.next_step();
         }
-        for part in &d.inputs[input].parts {
+        self.lasted.clear();
+        self.played = 0;
+        for (part, lasts) in d.inputs[input].parts.iter().zip(&d.inputs[input].frames) {
+            if self.played > 0 && kind(self) != Kind::Going {
+                break;
+            }
+            self.played += 1;
             let regs = self.acts(part, d.cycles)?;
             match &d.stride {
                 Stride::Call { at, until, max } => {
                     self.before.clear();
-                    for (a, n) in d.watched() {
+                    for &(a, n) in &d.watched {
                         for k in 0..n {
                             let v = self.peek((a as u32 + k) as u16);
                             self.before.push(v);
@@ -795,6 +914,15 @@ impl<'d> World<'d> {
                     let Machine::Whole(w) = &mut self.m else { unreachable!() };
                     for _ in 0..*times {
                         w.now.run_to_next(*at, d.cycles)?;
+                    }
+                }
+                Stride::Frames(lo, hi) => {
+                    let Machine::Whole(w) = &mut self.m else { unreachable!() };
+                    let from = w.now.bus.frame;
+                    w.now.run_frames(frames(lasts.unwrap_or((*lo, *hi))) as u64);
+                    self.lasted.push((w.now.bus.frame - from) as u32);
+                    if w.now.cpu.jammed {
+                        return Err(format!("the CPU jammed at ${:04x}", w.now.cpu.pc.wrapping_sub(1)));
                     }
                 }
             }
@@ -840,7 +968,8 @@ impl<'d> World<'d> {
     }
 
     /// Go to a state of the search.
-    fn enter(&mut self, key: &[u8], saved: Option<&Delta>) -> Result<(), String> {
+    fn enter(&mut self, key: &[u8], saved: Option<&best::Saved>) -> Result<(), String> {
+        let bytes = saved.map(|s| self.all_of(s));
         match &mut self.m {
             Machine::Flat(f) => {
                 for (&a, &v) in self.d.state.iter().zip(key) {
@@ -848,34 +977,16 @@ impl<'d> World<'d> {
                 }
             }
             Machine::Whole(w) => {
-                let mut bytes = (*w.start_bytes).clone();
-                for (i, b) in saved.expect("a saved machine").iter() {
-                    let at = *i as usize * BLOCK;
-                    let n = BLOCK.min(bytes.len() - at);
-                    bytes[at..at + n].copy_from_slice(&b[..n]);
-                }
-                w.here = C64::load_state(&bytes, w.roms.clone())?;
+                w.here = C64::load_state(&bytes.expect("a saved machine"), w.roms.clone())?;
                 w.now.clone_from(&w.here);
             }
         }
         Ok(())
     }
 
-    fn save(&mut self) -> Result<Option<Delta>, String> {
-        let Machine::Whole(w) = &mut self.m else { return Ok(None) };
-        let bytes = w.now.save_state();
-        if bytes.len() != w.start_bytes.len() {
-            return Err("the machine's saved state changed its length".into());
-        }
-        let mut v = vec![];
-        for (i, (a, b)) in bytes.chunks(BLOCK).zip(w.start_bytes.chunks(BLOCK)).enumerate() {
-            if a != b {
-                let mut block = [0; BLOCK];
-                block[..a.len()].copy_from_slice(a);
-                v.push((i as u32, block));
-            }
-        }
-        Ok(Some(v.into()))
+    /// None in flat memory: the state's own bytes are enough there.
+    fn save(&mut self) -> Option<best::Saved> {
+        matches!(self.m, Machine::Whole(_)).then(|| self.keep_it())
     }
 
     /// Back to the start, for a walk that takes nothing back.
@@ -892,16 +1003,45 @@ impl<'d> World<'d> {
 }
 
 impl Description {
+    /// The machine as the program starts, or as it was saved, and an input script from there.
+    fn power_on(&self, script: &str, roms: &Roms) -> Result<(C64, Script), String> {
+        let mut m;
+        match &self.load {
+            Some(bytes) => {
+                m = C64::load_state(bytes, roms.clone()).map_err(|e| format!("load: {e}"))?;
+                m.bus.sid.audio = None;
+            }
+            None => {
+                m = C64::new(roms.clone());
+                m.autostart_like_vice(&self.programs[0])?;
+            }
+        }
+        Ok((m, Script::parse_with(script, false, &self.labels)?))
+    }
+
+    /// Can a step last longer or shorter (`frames N-M`)?
+    pub fn has_ranges(&self) -> bool {
+        let Stride::Frames(lo, hi) = self.stride else { return false };
+        self.inputs.iter().flat_map(|i| &i.frames).any(|f| f.map_or(lo != hi, |(lo, hi)| lo != hi))
+    }
+
     /// The bytes `until changes …` looks at.
-    fn watched(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
+    fn watched(&self) -> Vec<(u16, u32)> {
         let c: &[Vec<Test>] = match &self.stride {
             Stride::Call { until, .. } => until,
             _ => &[],
         };
-        c.iter().flatten().filter_map(|t| match *t {
-            Test::Changes(a, n) => Some((a, n)),
-            _ => None,
-        })
+        let changes = |t: &Test| if let Test::Changes(a, n) = *t { Some((a, n)) } else { None };
+        let mut all: Vec<(u16, u32)> = c.iter().flatten().filter_map(changes).collect();
+        all.sort_unstable();
+        let mut v: Vec<(u16, u32)> = vec![];
+        for (a, n) in all {
+            match v.last_mut() {
+                Some((b, m)) if a as u32 <= *b as u32 + *m => *m = (*m).max(a as u32 + n - *b as u32),
+                _ => v.push((a, n)),
+            }
+        }
+        v
     }
 }
 
@@ -1113,7 +1253,7 @@ pub struct Search<'d> {
 
 enum Found {
     Known(u32),
-    New(Vec<u8>, Kind, Option<Delta>),
+    New(Vec<u8>, Kind, Option<best::Saved>),
     Failed(String),
     Closed,
     /// The search can't go on here; its worker stopped.
@@ -1124,7 +1264,7 @@ impl Found {
     fn bytes(&self) -> usize {
         size_of::<Found>()
             + match self {
-                Found::New(key, _, delta) => key.len() + delta.as_ref().map_or(0, |d| size_of_val(&**d)),
+                Found::New(key, _, saved) => key.len() + saved.as_ref().map_or(0, best::Saved::bytes),
                 _ => 0,
             }
     }
@@ -1134,6 +1274,12 @@ impl Found {
 pub fn search<'d>(
     d: &'d Description, limits: &Limits, mut progress: impl FnMut(usize, u64, usize),
 ) -> Result<Search<'d>, String> {
+    if d.state.is_empty() && !d.auto {
+        return Err("no state line (only --best does without)".into());
+    }
+    if d.has_ranges() {
+        return Err("a step of N-M frames works with --best only: a complete search needs one length".into());
+    }
     let t0 = Instant::now();
     let mut start = World::new(d)?;
     let first = kind(&mut start);
@@ -1166,8 +1312,8 @@ pub fn search<'d>(
     if let Machine::Flat(f) = &mut s.start.m {
         f.made.clear(); // what the start itself read stays marked
     }
-    let saved = s.start.save()?;
-    let mut saved_bytes = saved.as_ref().map_or(0, |d| size_of_val(&**d));
+    let saved = s.start.save();
+    let mut saved_bytes = saved.as_ref().map_or(0, best::Saved::bytes);
     // the machines of the states not yet expanded
     let mut queue = std::collections::VecDeque::from([saved]);
     let threads = limits.threads.max(1);
@@ -1251,7 +1397,7 @@ pub fn search<'d>(
                                 if kind == Kind::Goal {
                                     s.goal.get_or_insert(n);
                                 }
-                                let bytes = delta.as_ref().map_or(0, |d| size_of_val(&**d));
+                                let bytes = delta.as_ref().map_or(0, best::Saved::bytes);
                                 saved_bytes += bytes;
                                 largest = largest.max(bytes);
                                 queue.push_back(delta);
@@ -1272,7 +1418,7 @@ pub fn search<'d>(
             if i == end {
                 s.expanded = state + 1;
                 if let Some(d) = queue.pop_front().flatten() {
-                    saved_bytes -= size_of_val(&*d);
+                    saved_bytes -= d.bytes();
                 }
             }
             let memory =
@@ -1340,7 +1486,7 @@ fn kind(w: &mut World) -> Kind {
 
 impl<'d> Search<'d> {
     fn expand<'a>(
-        &self, w: &mut World<'d>, mine: std::ops::Range<usize>, saved: impl Fn(usize) -> Option<&'a Delta>,
+        &self, w: &mut World<'d>, mine: std::ops::Range<usize>, saved: impl Fn(usize) -> Option<&'a best::Saved>,
         late: impl Fn() -> bool,
     ) -> Vec<Found> {
         let mut out = Vec::with_capacity(mine.len() * self.d.inputs.len());
@@ -1375,16 +1521,10 @@ impl<'d> Search<'d> {
                         w.key(kind, &mut key);
                         match self.states.find(&key) {
                             Ok(n) => Found::Known(n),
-                            Err(_) => match w.save() {
-                                Ok(delta) => Found::New(key.clone(), kind, delta),
-                                Err(why) => Found::Error(why),
-                            },
+                            Err(_) => Found::New(key.clone(), kind, w.save()),
                         }
                     }
                 });
-                if let Some(Found::Error(_)) = out.last() {
-                    return out;
-                }
                 w.back(goes_on);
             }
         }
@@ -1787,9 +1927,37 @@ impl World<'_> {
 impl Description {
     /// The way as a script for `c64run --input` (whole machine).
     pub fn script(&self, way: &[usize]) -> Option<String> {
-        let ((start, n), Stride::To { at, times }) = (self.start?, &self.stride) else { return None };
+        if self.has_ranges() {
+            return None;
+        }
+        // the last step can reach the goal before its last part: so many were played, each as
+        // many frames long as it took (a transfer of the RAM expansion can take longer)
+        let mut played = vec![];
+        let mut w = World::new(self).ok()?;
+        for &i in way {
+            w.step(i).ok()?;
+            played.extend((0..w.played).map(|p| (i, p, w.lasted.get(p).copied().unwrap_or(0))));
+        }
+        // a loaded machine: where does it stand?
+        let load = self.load.as_ref().and_then(|b| C64::load_state(b, Roms::find().ok()?).ok());
+        self.script_of(played.into_iter(), load.is_some_and(|m| self.stands(&m)))
+    }
+
+    /// Does a loaded machine begin just where `step to` goes?
+    fn stands(&self, start: &C64) -> bool {
+        matches!(self.stride, Stride::To { at, .. } if at == start.cpu.pc)
+    }
+
+    /// The parts one after the other: input, part, frames it lasts. `standing`: a loaded
+    /// machine is just where `step to` goes.
+    fn script_of(&self, way: impl Iterator<Item = (usize, usize, u32)>, standing: bool) -> Option<String> {
         let mut s = String::from("# made by explore\n") + &self.start_script;
-        let mut head = format!("@${start:04x}:{n}");
+        let mut head = match (self.start, &self.stride) {
+            (_, Stride::Call { .. }) => return None,
+            (Some((start, n)), _) => format!("@${start:04x}:{n}"),
+            (None, Stride::To { at, .. }) if standing => format!("@${at:04x}:1"),
+            (None, _) => "0".to_string(),
+        };
         let device = |a: &Act| match a {
             Act::Device(Action::Joy { port, bits }) => {
                 let names = ["up", "down", "left", "right", "fire"];
@@ -1804,6 +1972,13 @@ impl Description {
                 };
                 Some(format!("keys {}", if k.is_empty() { "-".into() } else { k.iter().map(name).collect::<Vec<_>>().join(",") }))
             }
+            Act::Device(Action::Type(bytes)) => {
+                let letter = |&b: &u8| {
+                    let plain = b.is_ascii_alphanumeric() || b == b' ';
+                    if plain { (b as char).to_string() } else { format!("{{${b:02x}}}") }
+                };
+                Some(format!("type \"{}\"", bytes.iter().map(letter).collect::<String>()))
+            }
             Act::Poke { at, bytes, add: false } => {
                 let v: Option<Vec<String>> =
                     bytes.iter().map(|b| if let Value::Number(n) = b { Some(n.to_string()) } else { None }).collect();
@@ -1815,10 +1990,15 @@ impl Description {
             s += &format!("{head} {}\n", device(a)?);
             head = "+0".into();
         }
-        for (k, part) in way.iter().flat_map(|&i| &self.inputs[i].parts).enumerate() {
-            if k > 0 {
-                head = format!("@${at:04x}:{times}");
-            }
+        let mut before = None;
+        for (i, p, lasts) in way {
+            head = match (before, &self.stride) {
+                (Some(_), Stride::To { at, times }) => format!("@${at:04x}:{times}"),
+                (Some(n), _) => format!("+{n}"),
+                (None, _) => head,
+            };
+            before = Some(lasts);
+            let part = &self.inputs[i].parts[p];
             if part.is_empty() {
                 // nothing is done there, but the next part counts from it
                 s += &format!("{head} type \"\"\n");

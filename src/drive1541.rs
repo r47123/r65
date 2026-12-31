@@ -30,8 +30,13 @@
 //! (`rotation_1541_gcr_cycle`, `Circuit`). A .g64 or .p64 turns under that simulation from
 //! the start.
 //!
-//! Not emulated: attach/detach delays (a disk inserted before the drive starts has none
-//! in VICE either), no parallel cable, no second drive.
+//! Disks can be changed while the machine runs (`Drive1541::change`), with VICE's timing:
+//! about 0.6 s in which the old disk is pulled out, 0.6 s with none and 0.6 s in which the
+//! new one goes in, as the drive's light barrier (the write-protect sense) sees them; until
+//! the last is over nothing can be read. A disk inserted before the drive starts has no such
+//! delay, in VICE either.
+//!
+//! Not emulated: no parallel cable, no second drive.
 //! The 1541 and 1541-II differ only in their ROMs (`R65_DRIVE_ROM` picks another).
 //!
 //! Modified: translated from C/C++ to Rust and adapted to r65's machine model, December 2026.
@@ -86,14 +91,14 @@ pub fn find_rom() -> std::io::Result<Vec<u8>> {
     };
     if let Some(p) = std::env::var_os("R65_DRIVE_ROM") {
         let p = std::path::PathBuf::from(p);
-        let r = std::fs::read(&p).map_err(|e| std::io::Error::other(format!("R65_DRIVE_ROM={} (a file): {e}", p.display())))?;
+        let r = crate::files::read(&p, 1 << 20, "").map_err(|e| std::io::Error::other(format!("R65_DRIVE_ROM={} (a file): {e}", p.display())))?;
         return sized(&p, r);
     }
     let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("R65_C64_ROMS").map(Into::into).into_iter().collect();
     dirs.extend(crate::c64::vice_dirs("DRIVES"));
     for d in &dirs {
         let p = d.join(NAME);
-        if let Ok(r) = std::fs::read(&p) {
+        if let Ok(r) = crate::files::read(&p, 1 << 20, "") {
             return sized(&p, r);
         }
     }
@@ -230,12 +235,24 @@ pub struct Mech {
     c: Circuit,
     pub iec: Iec,
     pub led: bool,
+    /// Drive clocks of the last change of disk, 0 = over (VICE's `detach_clk`,
+    /// `attach_detach_clk`, `attach_clk`).
+    detach_clk: u64,
+    attach_detach_clk: u64,
+    attach_clk: u64,
 }
+
+/// VICE's `DRIVE_DETACH_DELAY`, `DRIVE_ATTACH_DETACH_DELAY` and `DRIVE_ATTACH_DELAY`, in
+/// drive cycles.
+const DETACH_DELAY: u64 = 3 * 200_000;
+const ATTACH_DETACH_DELAY: u64 = 3 * 400_000;
+const ATTACH_DELAY: u64 = 3 * 600_000;
 
 crate::state::walk_fields!(Mech {
     disk, read_only, half_track, head_offset, track_size, accum, rot_last_clk, last_read_data, last_write_data,
     bit_counter, speed_zone, wobble_sin, wobble_factor, byte_ready_active, byte_ready_level, byte_ready_edge,
     gcr_read, gcr_write_value, read_write_mode, so, complicated, req_ref_cycles, c, iec, led,
+    detach_clk, attach_detach_clk, attach_clk,
 });
 
 impl Mech {
@@ -266,6 +283,9 @@ impl Mech {
             c: Circuit::new(),
             iec: Iec::new(),
             led: false,
+            detach_clk: 0,
+            attach_detach_clk: 0,
+            attach_clk: 0,
         }
     }
 
@@ -749,11 +769,35 @@ impl Mech {
     }
 
     fn sync_found(&self) -> u8 {
-        if self.read_write_mode == 0 || self.last_read_data != 0x3ff {
+        if self.read_write_mode == 0 || self.attach_clk != 0 || self.last_read_data != 0x3ff {
             0x80
         } else {
             0
         }
+    }
+
+    /// `drive_writeprotect_sense`: 0 while something covers the light barrier. A disk on its
+    /// way out or in does, whether it is write-protected or not.
+    fn write_protect(&mut self, clk: u64) -> u8 {
+        if self.detach_clk != 0 {
+            if clk - self.detach_clk < DETACH_DELAY {
+                return 0;
+            }
+            self.detach_clk = 0;
+        }
+        if self.attach_detach_clk != 0 {
+            if clk - self.attach_detach_clk < ATTACH_DETACH_DELAY {
+                return 0x10;
+            }
+            self.attach_detach_clk = 0;
+        }
+        if self.attach_clk != 0 {
+            if clk - self.attach_clk < ATTACH_DELAY {
+                return 0;
+            }
+            self.attach_clk = 0;
+        }
+        if self.disk.is_some() && self.read_only { 0 } else { 0x10 }
     }
 }
 
@@ -785,8 +829,15 @@ impl ViaPorts for Via1Ports<'_> {
 impl ViaPorts for Via2Ports<'_> {
     fn read_pra(&mut self, regs: &[u8; 16], clk: u64) -> u8 {
         let m = &mut *self.0;
-        m.req_ref_cycles = BUS_READ_DELAY;
-        m.rotate(clk); // rotation_byte_read
+        // rotation_byte_read
+        if m.attach_clk == 0 {
+            m.req_ref_cycles = BUS_READ_DELAY;
+            m.rotate(clk);
+        } else if clk - m.attach_clk < ATTACH_DELAY {
+            m.gcr_read = 0;
+        } else {
+            m.attach_clk = 0;
+        }
         m.req_ref_cycles = 0;
         m.byte_ready_level = false;
         (m.gcr_read & !regs[via::DDRA]) | (regs[via::PRA] & regs[via::DDRA])
@@ -795,9 +846,9 @@ impl ViaPorts for Via2Ports<'_> {
         let m = &mut *self.0;
         m.req_ref_cycles = BUS_READ_DELAY;
         m.rotate(clk);
-        let wp = if m.read_only { 0 } else { 0x10 };
         m.byte_ready_level = false;
-        ((m.sync_found() | wp | 0x6f) & !regs[via::DDRB]) | (regs[via::PRB] & regs[via::DDRB])
+        let sync = m.sync_found(); // before the light barrier, which can end the delay
+        ((sync | m.write_protect(clk) | 0x6f) & !regs[via::DDRB]) | (regs[via::PRB] & regs[via::DDRB])
     }
     fn store_pra(&mut self, byte: u8, _: u8, clk: u64) {
         let m = &mut *self.0;
@@ -1026,10 +1077,14 @@ pub struct Drive1541 {
     watch_bits: Vec<u64>,
     /// The `watch` that `watch_bits` was built from.
     watch_built: Vec<u16>,
+    /// The disk in the drive as scripts call it, and those that lie beside it.
+    name: String,
+    shelf: Vec<(String, GcrDisk)>,
 }
 
 crate::state::walk_fields!(Drive1541 {
     cpu, bus, last_clk, stop_clk, accum, sync_factor, reset_pending, last_op, last_branch_delay, i_before, target,
+    name, shelf,
 } skip {
     watch, hits, watch_bits, watch_built,
 } tools {
@@ -1084,6 +1139,8 @@ impl Drive1541 {
             hits: Vec::new(),
             watch_bits: Vec::new(),
             watch_built: Vec::new(),
+            name: String::new(),
+            shelf: Vec::new(),
         })
     }
 
@@ -1098,6 +1155,7 @@ impl Drive1541 {
 
     /// Put a disk in the drive.
     pub fn insert(&mut self, disk: GcrDisk) {
+        self.name.clear();
         let m = &mut self.bus.m;
         m.complicated = disk.kind != Kind::D64;
         m.disk = Some(disk);
@@ -1106,7 +1164,97 @@ impl Drive1541 {
         m.set_half_track(ht);
     }
 
-    /// The disk, with what was written to it decoded into its image.
+    /// Lay a disk beside the drive under a name, for [`change`](Self::change). One of that
+    /// name that lies there already is replaced, also by the one in the drive when that is taken
+    /// out: give no disk the name ([`disk_name`](Self::disk_name)) of the one in the drive.
+    pub fn shelve(&mut self, name: &str, disk: GcrDisk) {
+        // by name, so that the order they came in is no part of the machine's state
+        let i = self.shelf.partition_point(|(n, _)| n.as_str() < name);
+        match self.shelf.get_mut(i).filter(|(n, _)| n == name) {
+            Some(old) => old.1 = disk,
+            None => self.shelf.insert(i, (name.to_string(), disk)),
+        }
+    }
+
+    /// The name of the disk in the drive ("" for one put in with [`insert`](Self::insert)
+    /// and not named since).
+    pub fn disk_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Give the disk in the drive a name, under which a change can bring it back.
+    pub fn name_disk(&mut self, name: &str) {
+        self.name = name.to_string();
+    }
+
+    /// While the machine runs: take the disk out and put in the one of that name, or none.
+    /// The old one goes to the shelf with what was written to it, so it is as it was left
+    /// when it comes back. The drive sees it as VICE's does (the module's documentation has
+    /// the delays: about 1.8 s until the new disk can be read). An error, and nothing done, if there is
+    /// no disk of that name; the one that is in the drive is taken out and put in again.
+    ///
+    /// The drive has to have caught up with the C64 ([`execute`](Self::execute)):
+    /// [`C64Bus::change_disk`](crate::c64::C64Bus::change_disk) sees to that.
+    pub fn change(&mut self, name: Option<&str>) -> Result<(), String> {
+        let known = |n: &str| self.shelf.iter().any(|(s, _)| s == n) || (self.bus.m.disk.is_some() && self.name == n);
+        if let Some(n) = name.filter(|n| !known(n)) {
+            return Err(format!("no disk {n:?} lies beside the drive"));
+        }
+        let clk = self.bus.clock.max(1); // 0 stands for none
+        if self.bus.m.read_write_mode == 0 {
+            // the head writes: what it wrote up to now belongs on the disk that leaves
+            self.bus.m.rotate(self.bus.clock);
+        }
+        if let Some(mut d) = self.bus.m.disk.take() {
+            d.writeback_all();
+            let old = std::mem::take(&mut self.name);
+            self.shelve(&old, d);
+            self.bus.m.detach_clk = clk;
+        }
+        let m = &mut self.bus.m;
+        m.complicated = false;
+        m.track_size = 0;
+        m.set_half_track(m.half_track);
+        if let Some(n) = name {
+            let i = self.shelf.iter().position(|(s, _)| s == n).expect("looked for above");
+            let (n, d) = self.shelf.remove(i);
+            self.insert(d);
+            self.name = n;
+            let m = &mut self.bus.m;
+            m.attach_clk = clk;
+            if m.detach_clk != 0 {
+                m.attach_detach_clk = clk;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the drive up to the C64's clock and let the head write what it has under way:
+    /// for the end of a run, before its disks are kept.
+    pub fn finish(&mut self, main_clk: u64) {
+        self.execute(main_clk);
+        if self.bus.m.read_write_mode == 0 {
+            self.bus.m.rotate(self.bus.clock);
+        }
+    }
+
+    /// Every disk there is, in the drive or beside it, with what was written to it decoded
+    /// into its image: the one in the drive first, the others by name.
+    pub fn disks(&mut self) -> Vec<(&str, &GcrDisk)> {
+        self.disk();
+        self.disk_list()
+    }
+
+    /// [`disks`](Self::disks) as they are: what was written to the one in the drive may not
+    /// be in its image yet. Changes nothing, so it can be asked at any time (decoding a
+    /// sector half written gives it an error byte).
+    pub fn disk_list(&self) -> Vec<(&str, &GcrDisk)> {
+        let inside = self.bus.m.disk.as_ref().map(|d| (self.name.as_str(), d));
+        inside.into_iter().chain(self.shelf.iter().map(|(n, d)| (n.as_str(), d))).collect()
+    }
+
+    /// The disk, with what was written to it decoded into its image. A write still under way
+    /// comes with [`finish`](Self::finish).
     pub fn disk(&mut self) -> Option<&GcrDisk> {
         let m = &mut self.bus.m;
         if let Some(d) = &mut m.disk {
@@ -1334,6 +1482,31 @@ mod tests {
         d.hits.clear();
         d.execute(400);
         assert!(!d.hits.is_empty() && d.hits.iter().all(|h| h.pc == 0xc001));
+    }
+
+    /// The head writes as the disk is changed: what it wrote up to then is on the old one.
+    #[test]
+    fn a_write_stays_on_the_disk_it_was_for() {
+        let mut d = Drive1541::new(&[0xea; 0x4000], 0).unwrap(); // NOPs: nothing asks the head
+        let disk = || GcrDisk::from_d64(&vec![0; 174_848]).unwrap();
+        let bytes = |g: &GcrDisk| g.tracks.clone();
+        d.insert(disk());
+        d.name_disk("a");
+        d.shelve("b", disk());
+        d.execute(1_000); // through its reset
+        let m = &mut d.bus.m;
+        m.byte_ready_active |= BRA_MOTOR_ON;
+        (m.read_write_mode, m.gcr_write_value) = (0, 0x55);
+        d.execute(5_000);
+        d.change(Some("b")).unwrap();
+        d.bus.m.rotate(d.bus.clock);
+        let was = bytes(&disk());
+        assert!(bytes(&d.shelf[0].1) != was, "nothing was written");
+        assert!(bytes(d.bus.m.disk.as_ref().unwrap()) == was, "it is on the new disk");
+        // and at the end of a run
+        let was = bytes(d.disk().unwrap());
+        d.finish(6_000);
+        assert!(bytes(d.disk().unwrap()) != was, "what the head was writing is missing");
     }
 
     #[test]

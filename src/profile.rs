@@ -168,7 +168,7 @@ impl Labels {
 
     /// The label at `addr`, else the nearest one below it (within a page) plus the
     /// offset, else the address.
-    fn name(&self, addr: u16, rom: bool) -> String {
+    pub(crate) fn name(&self, addr: u16, rom: bool) -> String {
         if let Some(n) = self.exact(addr, rom) {
             return n.to_string();
         }

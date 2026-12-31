@@ -1,6 +1,6 @@
 //! Run a C64 PRG (or a `.sid` tune) headless: boot, load, RUN, run for a while, check, report.
 //!
-//!     c64run GAME.prg|TUNE.sid|DISK.d64 [--file NAME] [--disk DISK.d64 [--disk-out OUT.d64]]
+//!     c64run GAME.prg|TUNE.sid|DISK.d64 [--file NAME] [--disk DISK.d64 [--disk-out OUT.d64] [--disks-out DIR]]
 //!                     [--cycles N | --frames N | --seconds S | --frames-after-start N]
 //!                     [--input SCRIPT]... [--input-log FILE] [--poke ADDR=VALUE[,VALUE]...]...
 //!                     [--until-text TEXT]... [--expect-text TEXT]... [--expect ADDR=VALUE]...
@@ -14,6 +14,8 @@
 //!                     [--profile LABELS [--profile-from FRAME] [--profile-top N]]
 //!                     [--sid 6581|8580] [--wav FILE] [--mute VOICES] [--song N]
 //!                     [--sid-log FILE] [--expect-sound VOICES [--sound-window FRAMES]]
+//!                     [--save-state FILE]
+//!     c64run --load-state FILE [the same options, without those that say what the machine is]
 //!
 //! The program is started when VICE would start it (`x64sc -autostartprgmode 1
 //! +autostart-delay-random`): one instruction after 3 s. --quick-start starts it as soon as
@@ -90,7 +92,7 @@
 //!   milestone that fails is followed by the later ones and the frame each was seen at
 //!   meanwhile; one that never counted says whether its text was there all along.
 //! * --expect-text TEXT: must be on the screen at the end (in either reading).
-//!   In both, `A & B` are two texts that have to be there in the same frame, anywhere (`\\&`
+//!   In both, `A & B` are two texts that have to be there in the same frame, anywhere (`\&`
 //!   is the character); an umlaut or `ß` stands for any character the program has drawn
 //!   itself, `{$xx}` for a screen code (`{$51}`, the ball).
 //!   A split screen (a status line from another screen address, text under a picture) is
@@ -183,6 +185,19 @@
 //!                                   inside is \"; else the first quote is typed)
 //!
 //!     500  poke  $c403=9,1       bytes, as --poke writes them
+//!     600  disk  side2.d64       another disk into the drive; `disk -` takes it out
+//!
+//! `disk` changes the disk as VICE does: the old one takes 0.6 s to come out, and after
+//! 1.8 s in all the new one can be read (give the program 90 frames before it goes on, or
+//! let the script wait: `@"INSERT SIDE 2" disk side2.d64`, `+100 keys space`, `+5 keys -`).
+//! What the program wrote on a disk is still there when it comes back later in the run;
+//! the files are never written to. --disk-out writes the disk that is in the drive at the end,
+//! --disks-out DIR each disk of the run under its file's name (not into the files the disks
+//! were read from). A loaded machine knows its disks only by the names they had where it was
+//! saved: no result goes over a file of such a name that is there already. All disks of a
+//! run together may take 200 MB of memory (some 350 .g64 or .d64).
+//! A name with a `;` or `#` goes in quotes.
+//! With `disk` lines the drive is there without --disk too, empty at first.
 //!
 //! `type` fills the keyboard buffer whether the program reads it or not: a program that
 //! clears the buffer first, or is still busy, loses the keys. Let it wait for the prompt
@@ -196,13 +211,37 @@
 //!                                  label (--labels FILE, else --profile's); without `:3`
 //!                                  the first
 //!     @read:$dc00:50  joy2 right   just before the CPU's 50th read of $DC00, which sees
-//!                                  it already (any address at $D000-$DFFF)
-//!     +10             joy2 -       10 frames after the line above
+//!                                  it already (any address at $D000-$DFFF; reads of a
+//!                                  RAM expansion's transfer do not count)
+//!     +10             joy2 -       10 frames after the line above (in the same --input)
 //!
 //! The `@` lines come one after the other: each begins to look and to count when the one
 //! before it has happened. A text that is on the screen already counts, but not the same
 //! text twice in a row: it has to go and come back. The report gives the frame each
 //! happened in, and names the one still waited for at the end.
+//!
+//! --save-state FILE writes the whole machine at the end of the run (after a failed check
+//! too): memory, chips, cartridge, the drive in the middle of what it does, all disks of the
+//! run with what was written on them. --load-state FILE, in place of a program, goes on from
+//! there, exactly as the first run would have: a long way into a game is run once, and many
+//! versions of what comes next start from it.
+//!
+//! * The load counts as the program start: --input, --poke, --until-text, the --…-every,
+//!   --seconds and --frames-after-start count from it; without a budget the run has 100 M
+//!   cycles from there. --cycles and --frames still count from power-on, so `--cycles N`
+//!   ends a run in one go and a run in two parts at the same cycle. (The other limits, too,
+//!   end a run after the instruction that passes them: two parts by --frames-after-start can
+//!   end a few cycles later than one, after a transfer of the RAM expansion some frames.)
+//! * The machine is what it was: --ntsc, --sid, --cart, --reu, --disk, --seed and their
+//!   like are refused. Other disks come with `disk` lines (if the first run had a drive); a
+//!   name the state knows is that disk as it was left, not the file.
+//! * Held keys and joysticks stay held. An --input script is not in the state: what was
+//!   left of the first run's is not done.
+//! * --wav of a run that goes on begins at the load; if the first run was with --wav too,
+//!   its sound goes on sample for sample, with its --mute unless there is a new one, else the
+//!   filter starts at rest.
+//! * The file fits the r65 that wrote it and the same ROMs. Keep scripts for what is meant
+//!   to last. It holds what the program and the disks hold.
 //!
 //! --input-log FILE writes what was put in and when (instructions done, clock, PC, raster
 //! line, cycle); tools/vice-compare.sh --input gives VICE the same from it.
@@ -285,6 +324,8 @@ use r65::input::{self, Script};
 use r65::profile::{Labels, Profiler};
 use r65::screen::Pattern;
 
+use r65::files::{self, same_file, same_place};
+
 /// The usage: this file's doc comment (`--help`, `-h`).
 fn help() -> String {
     include_str!("c64run.rs")
@@ -314,7 +355,7 @@ fn parse_num(t: &str) -> Option<u64> {
 fn value(v: Option<OsString>, flag: &str, what: &str) -> OsString {
     let v = v.filter(|v| !v.is_empty()).unwrap_or_else(|| die(format!("{flag} needs {what}")));
     let t = v.to_string_lossy();
-    if t.len() > 2 && t.starts_with("--") && t[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    if t == "-h" || t.len() > 2 && t.starts_with("--") && t[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         die(format!("{flag} needs {what}, not the option {t}"));
     }
     v
@@ -335,8 +376,30 @@ fn path(v: Option<OsString>, flag: &str) -> PathBuf {
 }
 
 /// An input file, read up to the largest c64run takes (a full .p64 stays below 4 MB).
-fn read_input(p: &std::path::Path) -> Vec<u8> {
-    read_up_to(p, 4_000_000, "a PRG, .sid or disk image")
+/// `disk`: --disk-out may write over it.
+fn read_input(p: &std::path::Path, disk: bool) -> Vec<u8> {
+    read_up_to(p, 4_000_000, "a PRG, .sid or disk image", if disk { "--disk-out" } else { "" })
+}
+
+const NO_P64: &str = "r65 reads .p64 images but does not write them";
+
+/// A loaded machine knows its disks by the names they had where it was saved. A file of that
+/// name, there already, may be the disk itself, whatever the name leads to from here.
+fn maybe_disk(from_state: bool, disk: &str, to: &std::path::Path) -> bool {
+    let disk = std::path::Path::new(disk);
+    let named = |to: &std::path::Path| disk.file_name().zip(to.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    from_state && disk.is_relative() && to.is_file() && (named(to) || named(&files::target(to)))
+}
+
+/// Would writing to `p` give a file in the folder `dir` with one of those names (small letters)?
+fn one_of(dir: &std::path::Path, p: &std::path::Path, name: impl Fn(&str) -> bool) -> bool {
+    let (p, dir) = (files::target(p), files::target(dir));
+    p.parent() == Some(&dir) && p.file_name().is_some_and(|n| name(&n.to_string_lossy().to_lowercase()))
+}
+
+/// The name --shots-every gives a frame's picture.
+fn picture(f: u64) -> String {
+    format!("f{f:06}.png")
 }
 
 /// Is that a disk image, by its name?
@@ -346,14 +409,11 @@ fn is_disk(p: &std::path::Path) -> bool {
 
 /// A cartridge: an EasyFlash with all its chips has a little more than 1 MB.
 fn read_cart(p: &std::path::Path) -> Cart {
-    Cart::from_crt(&read_up_to(p, 1_100_000, "a cartridge")).unwrap_or_else(|e| die(format!("{}: {e}", p.display())))
+    Cart::from_crt(&read_up_to(p, 1_100_000, "a cartridge", "")).unwrap_or_else(|e| die(format!("{}: {e}", p.display())))
 }
 
-fn read_up_to(p: &std::path::Path, max: u64, what: &str) -> Vec<u8> {
-    use std::io::Read;
-    let f = std::fs::File::open(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
-    let mut v = Vec::new();
-    f.take(max + 1).read_to_end(&mut v).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+fn read_up_to(p: &std::path::Path, max: u64, what: &str, but: &'static str) -> Vec<u8> {
+    let v = files::read(p, max, but).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
     if v.len() as u64 > max {
         die(format!("{}: more than {max} bytes, too big for {what}", p.display()));
     }
@@ -362,6 +422,31 @@ fn read_up_to(p: &std::path::Path, max: u64, what: &str) -> Vec<u8> {
 
 /// The budget without one of the options: 100 M cycles from power-on.
 const DEFAULT_CYCLES: u64 = 100_000_000;
+
+const MACHINE_OPTIONS: [&str; 16] = [
+    "--disk", "--file", "--cart", "--expansion", "--reu", "--ntsc", "--ntsc-old", "--old-cia", "--old-vic", "--sid",
+    "--seed", "--py65", "--no-badlines", "--collisions", "--quick-start", "--song",
+];
+
+/// The machine of --load-state. (On its own: inside `main` it cost the run 1 % of its speed.)
+#[cold]
+#[inline(never)]
+fn load_machine(p: &std::path::Path) -> C64 {
+    let bytes = read_up_to(p, r65::state::MAX_BYTES, "a saved state", "--save-state");
+    C64::load_state(&bytes, Roms::find().unwrap_or_else(|e| die(e))).unwrap_or_else(|e| die(format!("{}: {e}", p.display())))
+}
+
+/// --save-state: the file, and the report's line about it.
+#[cold]
+#[inline(never)]
+fn save_machine(m: &mut C64, p: &std::path::Path) -> String {
+    let bytes = m.save_state();
+    if bytes.len() as u64 > r65::state::MAX_BYTES {
+        die(format!("--save-state: {} bytes, more than --load-state takes ({}): fewer disks, please", bytes.len(), r65::state::MAX_BYTES));
+    }
+    files::write(p, "--save-state", &bytes).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+    format!("state: {} ({} bytes, at cycle {}, frame {} since power-on)", p.display(), bytes.len(), m.bus.clock, m.bus.frame)
+}
 
 /// What ends the run: one of these.
 #[derive(Clone, Copy, PartialEq)]
@@ -407,6 +492,13 @@ impl Every {
     fn arg(v: Option<OsString>, flag: &str) -> Every {
         let t = text(v, flag);
         Every::parse(&t).unwrap_or_else(|| die(format!("{flag} wants N or N:FROM-TO, in frames: {t}")))
+    }
+
+    /// Will it be due then? Asked before the run.
+    /// (A transfer of the RAM expansion can take the machine past it, to a later one: then
+    /// `files::create` sees it.)
+    fn has(&self, f: u64) -> bool {
+        (self.next..=self.to).contains(&f) && (f - self.next).is_multiple_of(self.n)
     }
 
     /// Is it due at the start of frame `f` (asked at every frame's)?
@@ -537,7 +629,7 @@ struct InputLog {
 
 impl InputLog {
     fn create(p: &std::path::Path) -> InputLog {
-        let f = std::fs::File::create(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        let f = files::create(p, "--input-log").unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         let mut l = InputLog { out: std::io::BufWriter::new(f), path: p.to_path_buf() };
         l.line("# r65 input: instructions done before it, clock, pc, raster line, cycle in it, what");
         l
@@ -554,9 +646,10 @@ impl InputLog {
             let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
             let what = match a {
                 input::Action::Joy { port, bits } => format!("joy{port} {bits:02x}"),
-                input::Action::Keys(_) => format!("keys {}", hex(&m.bus.keys)),
+                input::Action::Keys(k) => format!("keys {}", hex(&matrix(&k))),
                 input::Action::Type(b) => format!("type {}", hex(&b)),
                 input::Action::Poke { addr, bytes } => format!("poke {addr:04x} {}", hex(&bytes)),
+                input::Action::Disk(d) => format!("disk {}", d.as_deref().unwrap_or("-")),
             };
             self.line(&format!("{} {} {:04x} {} {} {what}", at.0, at.1, at.2, at.3, at.4));
         }
@@ -565,6 +658,17 @@ impl InputLog {
     fn place(m: &C64) -> (u64, u64, u16, u16, u8) {
         (m.instructions, m.bus.clock, m.cpu.pc, m.bus.line, m.bus.cycle())
     }
+}
+
+/// `C64Bus::keys` with these held (a script holds no others).
+fn matrix(held: &[String]) -> [u8; 8] {
+    let mut keys = [0xff; 8];
+    for (names, column) in r65::c64::KEY_NAMES.iter().zip(&mut keys) {
+        for (r, _) in names.iter().enumerate().filter(|(_, n)| held.iter().any(|h| h == *n)) {
+            *column &= !(1 << r);
+        }
+    }
+    keys
 }
 
 /// The flags as VICE's monitor shows them: `NV-BDIZC`, a `.` for each one clear.
@@ -577,18 +681,31 @@ fn read_labels(p: &std::path::Path) -> Labels {
     if p.as_os_str() == "-" {
         return Labels::default();
     }
-    let t = std::fs::read(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+    let t = read_up_to(p, 16_000_000, "a label file", "");
     Labels::parse(&String::from_utf8_lossy(&t)).unwrap_or_else(|e| die(format!("{}: {e}", p.display())))
 }
 
+/// A run's input scripts have at most so many bytes together.
+const MAX_SCRIPT: u64 = 16_000_000;
+
 /// --input: a file, or the script itself. A value with `;` or a newline always is one;
-/// another is one when no file of that name can be read and it parses.
-fn read_script(v: &str, labels: &Labels) -> Result<Script, String> {
+/// another is one when no file of that name can be read and it parses. `room`: so many bytes
+/// may the files still have.
+fn read_script(v: &str, labels: &Labels, room: &mut u64) -> Result<Script, String> {
     if v.contains([';', '\n']) {
         return Script::parse_with(v, true, labels);
     }
-    match std::fs::read_to_string(v) {
-        Ok(s) => Script::parse_with(&s, false, labels).map_err(|e| format!("{v}: {e}")),
+    // (a file longer than any script is read no further, and is no script then)
+    let read = files::open(v.as_ref(), "").and_then(|f| {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(f, *room + 1), &mut s).map(|_| s)
+    });
+    match read {
+        Ok(s) if s.len() as u64 > *room => Err(format!("{v}: more than {MAX_SCRIPT} bytes, too big for an input script")),
+        Ok(s) => {
+            *room -= s.len() as u64;
+            Script::parse_with(&s, false, labels).map_err(|e| format!("{v}: {e}"))
+        }
         // a value that starts as a script does is one: its own error
         Err(e) => Script::parse_with(v, true, labels).map_err(|pe| {
             if v.trim_start().starts_with(|c: char| c.is_ascii_digit() || c == '@' || c == '+') {
@@ -640,7 +757,7 @@ fn main() {
     let mut debugcart = false;
     let mut old_cia = false;
     let mut old_vic = false;
-    let mut video = Video::Pal;
+    let mut video = None;
     let mut reu = 0;
     let mut cart: Option<PathBuf> = None;
     let mut expansion: Option<String> = None;
@@ -665,13 +782,21 @@ fn main() {
     let mut sid_model: Option<r65::sid::Model> = None;
     let mut song: u16 = 0;
     let mut wav: Option<PathBuf> = None;
-    let mut mute: u8 = 0;
+    let mut mute: Option<u8> = None;
     let mut mute_digis = false;
     let mut disk: Option<PathBuf> = None;
     let mut trace8: Vec<String> = Vec::new();
     let mut disk_out: Option<PathBuf> = None;
+    let mut disks_out: Option<PathBuf> = None;
+    let mut save_state: Option<PathBuf> = None;
+    let mut load_state: Option<PathBuf> = None;
+    // the options that say what the machine is: a loaded one is what it was
+    let mut machine_options: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         let a = arg.to_string_lossy();
+        if MACHINE_OPTIONS.contains(&a.as_ref()) {
+            machine_options.push(a.to_string());
+        }
         match a.as_ref() {
             "--help" | "-h" => {
                 println!("{}", help());
@@ -739,9 +864,10 @@ fn main() {
             }
             "--mute" => {
                 let v = text(args.next(), "--mute");
+                let mute = mute.get_or_insert(0);
                 for c in v.chars().filter(|c| *c != ',') {
                     match c {
-                        '1'..='3' => mute |= 1 << (c as u8 - b'1'),
+                        '1'..='3' => *mute |= 1 << (c as u8 - b'1'),
                         'd' => mute_digis = true,
                         _ => die(format!("--mute wants voices 1-3 and d for the digis (\"1,3\", \"d\"): {v}")),
                     }
@@ -776,8 +902,12 @@ fn main() {
             "--debugcart" => debugcart = true,
             "--old-cia" => old_cia = true,
             "--old-vic" => old_vic = true,
-            "--ntsc" => video = Video::Ntsc,
-            "--ntsc-old" => video = Video::OldNtsc,
+            "--ntsc" | "--ntsc-old" => {
+                let v = if a == "--ntsc" { Video::Ntsc } else { Video::OldNtsc };
+                if video.replace(v).is_some_and(|w| w != v) {
+                    die("--ntsc and --ntsc-old: one of them only");
+                }
+            }
             "--reu" => reu = num(args.next(), "--reu") as usize,
             "--cart" => cart = Some(path(args.next(), "--cart")),
             "--expansion" => {
@@ -788,14 +918,31 @@ fn main() {
             "--ram" => ram_out = Some(path(args.next(), "--ram")),
             "--disk" => disk = Some(path(args.next(), "--disk")),
             "--disk-out" => disk_out = Some(path(args.next(), "--disk-out")),
+            "--disks-out" => disks_out = Some(path(args.next(), "--disks-out")),
+            "--save-state" => save_state = Some(path(args.next(), "--save-state")),
+            "--load-state" => load_state = Some(path(args.next(), "--load-state")),
             "--file" => file = Some(args.next().and_then(|a| a.into_string().ok()).unwrap_or_else(|| die("--file wants a file name"))),
             _ if prg.is_none() && !a.starts_with("--") => prg = Some(PathBuf::from(&arg)),
             _ => die(format!("unknown argument {a} (c64run --help lists them)")),
         }
     }
+    let mut loaded = load_state.as_ref().map(|p| {
+        if let Some(prg) = &prg {
+            die(format!("--load-state takes the place of the program: {} cannot be started as well", prg.display()));
+        }
+        if let Some(o) = machine_options.first() {
+            die(format!("{o} and --load-state: a saved machine is what it was, with its model, its cartridge and its disks (other disks: `disk` lines in --input)"));
+        }
+        load_machine(p)
+    });
+    let mut video = video.unwrap_or(Video::Pal);
+    if let Some(m) = &loaded {
+        video = m.bus.video();
+        py65 = !m.cpu.real_chip;
+    }
     let labels = profile.as_ref().map(|p| read_labels(p));
     // every address can be a label of --labels, else of --profile's
-    let named = labels_file.as_ref().or(profile.as_ref()).map(|p| read_labels(p)).unwrap_or_default();
+    let named = labels_file.as_ref().map(|p| read_labels(p)).or_else(|| labels.clone()).unwrap_or_default();
     let disasm: Vec<(u16, u32)> = disasm.iter().map(|v| range(v, 16, &named, "--disasm")).collect();
     let watch: Vec<(u16, u32)> = watch.iter().map(|v| range(v, 1, &named, "--watch")).collect();
     let trace: Vec<u16> = trace.iter().map(|v| addr(v, &named, "--trace")).collect();
@@ -824,20 +971,23 @@ fn main() {
         b => b,
     });
     let mut script = Script::default();
+    let mut room = MAX_SCRIPT;
     for v in &inputs {
-        script.append(read_script(v, &named).unwrap_or_else(|e| die(e)));
+        script.append(read_script(v, &named, &mut room).unwrap_or_else(|e| die(e)));
     }
     // --disk without a program: boot to READY, the rest is up to --input
     // --cart without a program: the machine is switched on with it and runs
     let only_cart = prg.is_none() && cart.is_some();
     let only_boot = prg.is_none() && disk.is_some() && !only_cart;
+    let from_state = loaded.is_some();
     let prg = prg
+        .or(load_state)
         .or_else(|| cart.clone())
         .or_else(|| disk.clone())
         .unwrap_or_else(|| die("usage: c64run GAME.prg [options]; c64run --help tells more"));
-    let data = if only_cart { Vec::new() } else { read_input(&prg) };
+    let data = if only_cart || only_boot || from_state { Vec::new() } else { read_input(&prg, is_disk(&prg)) };
     // a .d64 as the program: into the drive, and LOAD"*",8,1 from it
-    let boot_disk = !only_boot && !only_cart && is_disk(&prg);
+    let boot_disk = !only_boot && !only_cart && !from_state && is_disk(&prg);
     if boot_disk && let Err(e) = r65::gcr::GcrDisk::from_image(&data) {
         die(format!("{}: {e}", prg.display()));
     }
@@ -854,43 +1004,151 @@ fn main() {
     let tune = (!boot_disk && !only_boot && !only_cart && (data.starts_with(b"PSID") || data.starts_with(b"RSID")))
         .then(|| r65::psid::Psid::parse(&data).unwrap_or_else(|e| die(format!("{}: {e}", prg.display()))));
     let sid_model = sid_model.or(tune.as_ref().and_then(|t| t.model())).unwrap_or(r65::sid::Model::Mos8580);
-    let roms = Roms::find().unwrap_or_else(|e| die(e));
 
     let t0 = Instant::now();
-    let mut m = C64::with_seed(roms, seed);
-    m.bus.badlines = badlines;
-    m.bus.collisions = collisions;
-    m.cpu.real_chip = !py65;
-    m.bus.set_old_cias(old_cia);
-    m.bus.set_old_vic(old_vic);
-    m.bus.set_video(video).unwrap_or_else(|e| die(e));
-    m.bus.set_reu(reu).unwrap_or_else(|e| die(e));
-    match (&cart, &expansion) {
-        (Some(_), Some(_)) => die("--cart and --expansion: one thing in the port only"),
-        (Some(f), _) => m.set_cart(read_cart(f)),
-        (_, Some(name)) => m.set_cart(Cart::expansion(name).unwrap_or_else(|e| die(e))),
-        _ => {}
-    }
-    m.bus.sid.model = sid_model;
-    if wav.is_some() {
-        m.bus.sid.start_audio(44_100);
-        m.bus.sid.audio.as_mut().unwrap().mute(mute);
-        if mute_digis {
-            m.bus.sid.audio.as_mut().unwrap().fix_volume(15);
+    let mut m = loaded.take().unwrap_or_else(|| {
+        let mut m = C64::with_seed(Roms::find().unwrap_or_else(|e| die(e)), seed);
+        m.bus.badlines = badlines;
+        m.bus.collisions = collisions;
+        m.cpu.real_chip = !py65;
+        m.bus.set_old_cias(old_cia);
+        m.bus.set_old_vic(old_vic);
+        m.bus.set_video(video).unwrap_or_else(|e| die(e));
+        m.bus.set_reu(reu).unwrap_or_else(|e| die(e));
+        match (&cart, &expansion) {
+            (Some(_), Some(_)) => die("--cart and --expansion: one thing in the port only"),
+            (Some(f), _) => m.set_cart(read_cart(f)),
+            (_, Some(name)) => m.set_cart(Cart::expansion(name).unwrap_or_else(|e| die(e))),
+            _ => {}
         }
+        m.bus.sid.model = sid_model;
+        m
+    });
+    if wav.is_some() {
+        // (a state saved in a run with --wav: that recording goes on)
+        if m.bus.sid.audio.is_none() {
+            m.bus.sid.start_audio(44_100);
+        }
+        let a = m.bus.sid.audio.as_mut().unwrap();
+        // (without --mute it goes on as that one was, too)
+        if let Some(v) = mute {
+            a.mute(v);
+            if mute_digis { a.fix_volume(15) } else { a.free_volume() }
+        }
+    } else {
+        m.bus.sid.audio = None;
+    }
+    if debugcart {
+        m.bus.debug_exit = None; // a loaded machine's result is of the run before
     }
     m.watch = trace;
-    if let Some(d) = &disk {
-        let img = read_input(d);
-        if disk_out.is_some() && img.starts_with(b"P64-1541") {
-            die("--disk-out: r65 reads .p64 images but does not write them");
-        }
-        let g = r65::gcr::GcrDisk::from_image(&img).unwrap_or_else(|e| die(format!("{}: {e}", d.display())));
+    if !from_state && (disk.is_some() || script.changes_disks()) {
+        let g = disk.as_ref().map(|d| {
+            r65::gcr::GcrDisk::from_image(&read_input(d, true)).unwrap_or_else(|e| die(format!("{}: {e}", d.display())))
+        });
         let rom = r65::drive1541::find_rom().unwrap_or_else(|e| die(e));
-        m.attach_drive(&rom, Some(g)).unwrap_or_else(|e| die(e));
-        m.bus.drive.as_mut().unwrap().watch = trace8.clone();
+        m.attach_drive(&rom, g).unwrap_or_else(|e| die(e));
+    }
+    if m.bus.drive.is_some() {
+        script.read_disks(&mut m, disk.as_deref(), |p| Ok(read_input(p, true))).unwrap_or_else(|e| die(e));
+        let drive = m.bus.drive.as_mut().unwrap();
+        drive.watch = trace8.clone();
+        // before the run: can the disks be written at the end?
+        let list = drive.disk_list();
+        if list.len() > 1 {
+            files::no_exception("--disk-out");
+        }
+        if from_state {
+            let but = if list.len() == 1 { "--disk-out" } else { "" };
+            list.iter().for_each(|(n, _)| files::perhaps(n, but));
+        }
+        // (--disk-out writes only the one in the drive at the end: looked at there again)
+        let p64 = |g: &r65::gcr::GcrDisk| g.kind == r65::gcr::Kind::P64;
+        if disks_out.is_some() && let Some((n, _)) = list.iter().find(|(_, g)| p64(g)) {
+            die(format!("--disks-out: {n}: {NO_P64}"));
+        }
+        if disk_out.is_some() && !list.is_empty() && list.iter().all(|(_, g)| p64(g)) {
+            die(format!("--disk-out: {}: {NO_P64}", list[0].0));
+        }
+        if let Some(to) = &disk_out
+            && list.len() > 1
+            && let Some((n, _)) = list.iter().find(|(n, _)| {
+                let p = std::path::Path::new(n);
+                same_file(p, to) || maybe_disk(from_state, n, to)
+            })
+        {
+            die(format!("--disk-out: {n} is one of the run's disks itself, and another may be in the drive at the end; another file, please"));
+        }
+        if let Some(dir) = &disks_out {
+            // no file is written twice (`A.d64` and `a.d64` are one file on many systems),
+            // and none a disk was read from
+            let mut files: Vec<String> = Vec::new();
+            let mut made: Vec<PathBuf> = Vec::new();
+            for (n, _) in &list {
+                let to = disk_copy(dir, n);
+                if list.iter().any(|(n, _)| same_file(std::path::Path::new(n), &to)) {
+                    die(format!("--disks-out: {} is one of the run's disks itself; another folder, please", to.display()));
+                }
+                if maybe_disk(from_state, n, &to) {
+                    die(format!(
+                        "--disks-out: {} is there already, and it could be the disk itself: a saved machine knows it only as {n}, from the folder it was saved in; another folder, please",
+                        to.display()
+                    ));
+                }
+                // (a link that is there already)
+                if to.exists() && made.iter().any(|m| same_file(m, &to)) {
+                    die(format!("--disks-out: two disks would both be written to the file {}", to.display()));
+                }
+                made.push(to.clone());
+                let name = to.to_string_lossy().to_lowercase();
+                if files.contains(&name) {
+                    die(format!("--disks-out: two disks would both become {}", to.display()));
+                }
+                files.push(name);
+            }
+            std::fs::create_dir_all(dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display())));
+        }
+    } else if from_state && script.changes_disks() {
+        die(format!("{}: the saved machine has no drive for the `disk` lines (a run with --disk or with `disk` lines has one)", prg.display()));
     } else if !trace8.is_empty() {
         die("--trace 8:ADDR needs a drive (--disk)");
+    } else if disk_out.is_some() || disks_out.is_some() {
+        die("--disk-out and --disks-out need a drive (--disk, or `disk` lines in --input)");
+    }
+    // no two results into one file, and none over a file that is read
+    let disks: Vec<String> = m.bus.drive.iter().flat_map(|d| d.disk_list()).map(|(n, _)| n.to_string()).filter(|n| !n.is_empty()).collect();
+    let copies: Vec<PathBuf> = disks_out.iter().flat_map(|dir| disks.iter().map(|n| disk_copy(dir, n))).collect();
+    let results: Vec<(&str, &PathBuf)> = [
+        ("--save-state", &save_state), ("--disk-out", &disk_out), ("--shot", &shot), ("--wav", &wav), ("--ram", &ram_out),
+        ("--sid-log", &sid_log), ("--input-log", &input_log),
+    ].into_iter().filter_map(|(o, p)| Some((o, p.as_ref()?))).chain(copies.iter().map(|p| ("--disks-out", p))).collect();
+    for (i, (o, p)) in results.iter().enumerate() {
+        if let Some((other, _)) = results[..i].iter().find(|(_, q)| same_place(p, q)) {
+            die(format!("{other} and {o} would both be written to the file {}", p.display()));
+        }
+        if let Some((e, dir)) = &every
+            && one_of(dir, p, |n| {
+                let f = n.strip_prefix('f').and_then(|n| n.strip_suffix(".png")).and_then(|n| n.parse().ok());
+                f.is_some_and(|f| n == picture(f) && e.has(f))
+            })
+        {
+            die(format!("{o} {}: the pictures of --shots-every have such names", p.display()));
+        }
+        // the disks: looked at above for those two
+        if !o.starts_with("--disk")
+            && let Some(n) = disks.iter().find(|n| same_place(p, n.as_ref()) || maybe_disk(from_state, n, p))
+        {
+            die(format!("{o} {}: that is a disk of the run ({n}), or could be", p.display()));
+        }
+        // (a loaded state may be written over by the one that follows it, the disk by --disk-out;
+        // `files::create` looks once more as it is written)
+        if let Some(f) = files::used(p, o) {
+            die(format!("{o} would be written over {}, which the run reads", f.display()));
+        }
+        files::reserve(p, o);
+    }
+    if let Some(d) = save_state.as_ref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d).unwrap_or_else(|e| die(format!("{}: {e}", d.display())));
     }
     // a start that failed (?LOAD ERROR, ?FILE NOT FOUND): the machine runs on as VICE's does, so
     // that picture, text and RAM show what happened; the exit status is 1
@@ -931,7 +1189,7 @@ fn main() {
                 (0, 0)
             })
         }
-        None if only_cart => (0, 0),
+        None if only_cart || from_state => (0, 0),
         None if only_boot => {
             m.boot().unwrap_or_else(|e| die(e));
             (0, 0)
@@ -945,8 +1203,9 @@ fn main() {
         }
     };
     let booted = m.bus.clock;
+    let before = if from_state { booted } else { 0 }; // cycles this run did not do
     let cycles = match budget {
-        None => DEFAULT_CYCLES,
+        None => before + DEFAULT_CYCLES,
         Some(Budget::Cycles(n)) => n,
         Some(Budget::Frames(_)) => unreachable!("cycles by now"),
         Some(Budget::Seconds(s)) => booted + (s * hz).round() as u64,
@@ -955,10 +1214,17 @@ fn main() {
             .and_then(|c| c.checked_add(booted))
             .unwrap_or_else(|| die("--frames-after-start: too many")),
     };
+    if from_state && booted >= cycles {
+        die(format!(
+            "{}: saved at cycle {booted} (frame {}), so nothing is left of a budget of {cycles} cycles from power-on; --frames-after-start and --seconds count from the state",
+            prg.display(),
+            m.bus.frame
+        ));
+    }
     if booted >= cycles && no_start.is_none() {
         die(format!("the cycle budget ({cycles}) ran out before the program started ({booted} cycles)"));
     }
-    if wav.is_some() && (cycles as f64 / hz * 44_100.0) as usize > r65::sid::Audio::WAV_MAX_SAMPLES {
+    if wav.is_some() && ((cycles - before) as f64 / hz * 44_100.0) as usize > r65::sid::Audio::WAV_MAX_SAMPLES {
         die("--wav: more sound than a WAV file holds (6.7 hours)");
     }
     if let Some((_, dir)) = &every {
@@ -972,7 +1238,7 @@ fn main() {
     }
     let mut profiler = labels.map(|l| Profiler::new(l, &m, profile_from));
     let mut log_out = sid_log.as_ref().map(|p| {
-        let f = std::fs::File::create(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        let f = files::create(p, "--sid-log").unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         let mut w = std::io::BufWriter::new(f);
         writeln!(w, "# r65 SID writes: clock, frame (from the program start), raster line, cycle in it, register, value")
             .unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
@@ -982,11 +1248,13 @@ fn main() {
     // which voices sounded in each of the last `sound_window` frames
     let mut heard: std::collections::VecDeque<[bool; 3]> = std::collections::VecDeque::new();
     m.bus.sid.sync(m.bus.clock);
-    m.bus.sid.take_heard();
+    if !from_state {
+        m.bus.sid.take_heard(); // (a loaded machine goes on with its frame)
+    }
     // the wav starts where VICE's of an autostarted PRG starts; a quick start or a disk (for
     // which that is not pinned) at the program start, --disk alone at READY
     let wav_first = match &m.bus.sid.audio {
-        Some(a) if tune.is_none() && !quick && !boot_disk && !only_boot && !only_cart && a.rate == 44_100 => r65::sid::VICE_WAV_FIRST,
+        Some(a) if !from_state && tune.is_none() && !quick && !boot_disk && !only_boot && !only_cart && a.rate == 44_100 => r65::sid::VICE_WAV_FIRST,
         Some(a) => a.samples.len(),
         None => 0,
     };
@@ -1026,8 +1294,8 @@ fn main() {
             if let Some((e, dir)) = &mut every
                 && e.due(f)
             {
-                let p = dir.join(format!("f{f:06}.png"));
-                m.save_png(&p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+                let p = dir.join(picture(f));
+                files::write_no_link(&p, "--shots-every", &m.png()).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
             }
             for (e, what) in &mut peek_every {
                 if e.due(f) {
@@ -1098,6 +1366,12 @@ fn main() {
             break;
         }
     }
+    script.finish(&mut m);
+    // what was done before the instruction that did not run any more (the last milestone)
+    if let Some(l) = &mut input_log {
+        let at = InputLog::place(&m);
+        l.note(&mut m, at);
+    }
     // a run that stopped right at a frame's end: that frame counts
     if m.bus.frame != last_frame && last_frame != u64::MAX {
         m.bus.sid.sync(m.bus.clock);
@@ -1113,6 +1387,8 @@ fn main() {
         write_sid_log(&mut m, w, start_frame, sid_log.as_ref().unwrap());
         w.flush().unwrap_or_else(|e| die(format!("{}: {e}", sid_log.as_ref().unwrap().display())));
     }
+    // before anything below looks at the machine or its disks
+    let saved = save_state.map(|p| save_machine(&mut m, &p));
     // a result written after the budget ran out does not count
     if m.bus.debug_exit_at >= cycles {
         m.bus.debug_exit = None;
@@ -1124,6 +1400,11 @@ fn main() {
     }
     if no_start.is_some() {
         println!("{}: not started; inputs, milestones and shots count frames from cycle {booted}", prg.display());
+    } else if from_state {
+        println!(
+            "{}: went on at cycle {booted} (in frame {start_frame} since power-on; inputs, milestones and shots count frames from here)",
+            prg.display()
+        );
     } else if only_cart {
         println!("{}: in the cartridge port from power-on", prg.display());
     } else if only_boot {
@@ -1136,12 +1417,13 @@ fn main() {
         );
     }
     println!(
-        "ran {} cycles ({} frames since power-on, {:.1} s of C64 time) in {:.3} s = {:.0}x real time; {} instructions, {} stolen by badlines, {} SID writes",
-        m.bus.clock,
+        "ran {} cycles ({}{} frames since power-on, {:.1} s of C64 time) in {:.3} s = {:.0}x real time; {} instructions, {} stolen by badlines, {} SID writes",
+        m.bus.clock - before,
+        if from_state { "now " } else { "" },
         m.bus.frame,
-        m.bus.clock as f64 / hz,
+        (m.bus.clock - before) as f64 / hz,
         dt,
-        m.bus.clock as f64 / hz / dt,
+        (m.bus.clock - before) as f64 / hz / dt,
         m.instructions,
         m.bus.stolen,
         m.bus.sid_writes
@@ -1176,7 +1458,7 @@ fn main() {
 
     for w in m.take_writes() {
         println!(
-            "write ${:04x}{} {:02x} -> {:02x} clock {} frame {} line {} cycle {} pc ${:04x}",
+            "write ${:04x}{} {:02x} -> {:02x} clock {} frame {} line {} cycle {} pc ${:04x}{}",
             w.addr,
             if w.io { " (io)" } else { "" },
             w.old,
@@ -1185,7 +1467,13 @@ fn main() {
             w.frame - start_frame,
             w.line,
             w.cycle,
-            w.pc
+            w.pc,
+            match (w.dma, w.stored) {
+                (true, true) => " (held up by a transfer of the RAM expansion, which wrote)",
+                (true, false) => " (held up by a transfer of the RAM expansion, which wrote) (not stored: the cartridge or expansion took it)",
+                (_, false) => " (not stored: the cartridge or expansion took it)",
+                _ => "",
+            }
         );
     }
     for h in script.happened() {
@@ -1321,29 +1609,70 @@ fn main() {
         if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).unwrap_or_else(|e| die(format!("{}: {e}", dir.display())));
         }
-        m.save_png(&p).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        files::write(&p, "--shot", &m.png()).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         println!("picture: {}", p.display());
+    }
+    if let Some(s) = &saved {
+        println!("{s}");
     }
     if let Some(p) = &wav {
         m.bus.sid.sync(m.bus.clock);
         let a = m.bus.sid.audio.as_ref().unwrap();
-        std::fs::write(p, a.wav_from(wav_first)).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        files::write(p, "--wav", &a.wav_from(wav_first)).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
         println!("sound: {} ({:.1} s)", p.display(), a.samples.len().saturating_sub(wav_first) as f64 / a.rate as f64);
     }
-    if let Some(p) = disk_out {
-        let disk = m.bus.drive.as_mut().and_then(|d| d.disk().map(|g| (g.image.clone(), g.not_kept())));
-        let (img, lost) = disk.unwrap_or_else(|| die("--disk-out: no disk in the drive"));
-        if !lost.is_empty() {
-            let v: Vec<String> = lost.iter().map(|&h| format!("{}{}", h / 2, if h % 2 == 0 { "" } else { ".5" })).collect();
-            eprintln!("--disk-out: written to, but the image has no room for it: track {}", v.join(", "));
+    if (disk_out.is_some() || disks_out.is_some())
+        && let Some(d) = &mut m.bus.drive
+    {
+        d.finish(m.bus.clock);
+        // looked at before the run, but folders made since can lead elsewhere
+        let list = d.disk_list();
+        for p in disk_out.iter().cloned().chain(disks_out.iter().flat_map(|dir| list.iter().map(|(n, _)| disk_copy(dir, n)))) {
+            // (--disk-out may write over the only disk)
+            if (list.len() > 1 || Some(&p) != disk_out.as_ref())
+                && let Some((n, _)) = list.iter().find(|(n, _)| same_file(std::path::Path::new(n), &p))
+            {
+                die(format!("{}: that is {n}, one of the run's disks itself: no disk written", p.display()));
+            }
         }
-        std::fs::write(&p, img).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+    }
+    if let Some(p) = disk_out {
+        let disk = m.bus.drive.as_mut().and_then(|d| d.disk().map(|g| (g.image.clone(), g.not_kept(), g.kind)));
+        let (img, lost, kind) = disk.unwrap_or_else(|| die("--disk-out: no disk in the drive"));
+        if kind == r65::gcr::Kind::P64 {
+            die(format!("--disk-out: the disk in the drive at the end: {NO_P64}"));
+        }
+        no_room("--disk-out", &lost);
+        files::write(&p, "--disk-out", &img).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+    }
+    if let Some(dir) = disks_out {
+        let drive = m.bus.drive.as_mut().unwrap(); // looked for before the run
+        for (name, g) in drive.disks() {
+            let to = disk_copy(&dir, name);
+            no_room(name, &g.not_kept());
+            files::write(&to, "--disks-out", &g.image).unwrap_or_else(|e| die(format!("{}: {e}", to.display())));
+            println!("disk: {}", to.display());
+        }
     }
     if let Some(p) = ram_out {
-        std::fs::write(&p, &m.bus.ram[..]).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
+        files::write(&p, "--ram", &m.bus.ram[..]).unwrap_or_else(|e| die(format!("{}: {e}", p.display())));
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// Where --disks-out puts the disk read from `name`.
+fn disk_copy(dir: &std::path::Path, name: &str) -> PathBuf {
+    let file = std::path::Path::new(name).file_name();
+    dir.join(file.unwrap_or_else(|| die(format!("--disks-out: {name}: no file name"))))
+}
+
+/// Say which tracks (half-track numbers) were written to for nothing.
+fn no_room(what: &str, lost: &[usize]) {
+    if !lost.is_empty() {
+        let v: Vec<String> = lost.iter().map(|&h| format!("{}{}", h / 2, if h % 2 == 0 { "" } else { ".5" })).collect();
+        eprintln!("{what}: written to, but the image has no room for it: track {}", v.join(", "));
     }
 }
 

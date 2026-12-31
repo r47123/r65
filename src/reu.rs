@@ -88,6 +88,10 @@ impl Reu {
         Ok(u)
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.ram.len()
+    }
+
     /// The unit's RAM.
     pub fn ram(&mut self) -> &mut [u8] {
         &mut self.ram

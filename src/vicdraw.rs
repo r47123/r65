@@ -277,6 +277,171 @@ const fn flags_before(v: Video) -> [Flags; MAX_CYCLES] {
 static FLAGS: [[Flags; MAX_CYCLES]; 3] =
     [flags_before(Video::Pal), flags_before(Video::OldNtsc), flags_before(Video::Ntsc)];
 
+/// Watches a line being drawn (`Probe`); `()` watches nothing and costs nothing.
+pub(crate) trait Watcher {
+    /// The draw of cycle `k` begins.
+    fn cycle(&mut self, _k: usize) {}
+    /// Pixel `i` begins a new graphics byte (the one that entered the pipe two cycles ago).
+    fn taken(&mut self) {}
+    /// Graphics pixel `i`: the video mode (ECM, BMM, MCM: 16, 8, 4), its two bits, its colour code.
+    fn graphic(&mut self, _i: usize, _mode: u8, _bits: u8, _code: u8) {}
+    /// A g-access enters the pipe: its column and the index in the matrix buffer.
+    fn piped(&mut self, _g: Option<(usize, Option<usize>)>) {}
+    fn sprite_loaded(&mut self, _s: usize) {}
+    /// Sprite `s` begins at X `x`.
+    fn sprite_begins(&mut self, _s: usize, _x: u16) {}
+    /// Sprite `s` takes its next pixel (or pair) from the shift register.
+    fn sprite_sampled(&mut self, _s: usize) {}
+    fn sprite_shifted(&mut self, _s: usize) {}
+    /// The sprites with a pixel at `i`, the one on top, its two bits, the colour code if it shows.
+    /// `controls`: $D01B, $D01C and $D01D as they are used now.
+    fn sprites(&mut self, _i: usize, _mask: u8, _top: usize, _bits: u8, _code: Option<u8>, _controls: [u8; 3]) {}
+    fn border(&mut self, _from: usize, _to: usize, _vertical: bool) {}
+    /// The eight pixels rendered so far go on the screen in this draw; `grey`: the first one
+    /// is the 8565's grey dot.
+    fn shown(&mut self, _grey: bool) {}
+}
+
+impl Watcher for () {}
+
+/// What one pixel was made of.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Seen {
+    /// The colour code: 0-15 a colour the graphics carry themselves, else $20 and up: the
+    /// VIC register it comes from.
+    pub code: u8,
+    pub grey: bool,
+    /// The border covers it (because of the top and bottom: true).
+    pub border: Option<bool>,
+    /// The video mode and the pixel's two bits (bit 1: foreground).
+    pub mode: u8,
+    pub bits: u8,
+    /// The g-access's column and matrix index.
+    pub fetch: Option<(usize, Option<usize>)>,
+    /// The sprites with a pixel here, the top one, its two bits, and whether it shows.
+    pub sprites: u8,
+    pub top: usize,
+    pub top_bits: u8,
+    pub sprite_shows: bool,
+    /// $D01B, $D01C and $D01D as this pixel used them.
+    pub controls: [u8; 3],
+    /// Per sprite: which of its 24 pixels this is, the X it began at.
+    pub sprite_pixel: [u8; 8],
+    pub sprite_x: [u16; 8],
+    /// Per sprite: the draw its data came in, counted from the line's start (the line
+    /// before: negative), and the draw it began in.
+    pub loaded: [i32; 8],
+    pub began: [i32; 8],
+    /// The draw that rendered it, likewise.
+    pub drawn: i32,
+}
+
+/// Watches for one pixel: `pixel` of the draw of cycle `k` on the line after `next_line`.
+pub(crate) struct Probe {
+    want: (usize, usize),
+    armed: bool,
+    len: i32,
+    k: i32,
+    pipe: [Option<(usize, Option<usize>)>; 2],
+    fetch: Option<(usize, Option<usize>)>,
+    shifts: [u8; 8],
+    sampled: [u8; 8],
+    x: [u16; 8],
+    loaded: [i32; 8],
+    began: [i32; 8],
+    now: [Seen; 8],
+    before: [Seen; 8],
+    pub found: Option<Seen>,
+}
+
+impl Probe {
+    /// For the picture's column `x`. Draw the line before with it, then `next_line`, then the
+    /// line itself.
+    pub fn new(x: usize, video: Video) -> Probe {
+        let len = video.cycles_per_line() as i32;
+        let empty = Seen { code: COL_D020, border: Some(false), ..Seen::default() };
+        Probe {
+            want: (14 + x / 8, x % 8),
+            armed: false,
+            len,
+            k: -len,
+            pipe: [None; 2],
+            fetch: None,
+            shifts: [0; 8],
+            sampled: [0; 8],
+            x: [0; 8],
+            loaded: [i32::MIN; 8],
+            began: [i32::MIN; 8],
+            now: [empty; 8],
+            before: [empty; 8],
+            found: None,
+        }
+    }
+
+    pub fn next_line(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Watcher for Probe {
+    fn cycle(&mut self, k: usize) {
+        self.k = k as i32 - if self.armed { 0 } else { self.len };
+        self.before = self.now;
+        self.now = [Seen::default(); 8];
+    }
+
+    fn taken(&mut self) {
+        self.fetch = self.pipe[1];
+    }
+
+    fn graphic(&mut self, i: usize, mode: u8, bits: u8, code: u8) {
+        self.now[i] = Seen { code, mode, bits, fetch: self.fetch, drawn: self.k, ..Seen::default() };
+    }
+
+    fn piped(&mut self, g: Option<(usize, Option<usize>)>) {
+        self.pipe = [g, self.pipe[0]];
+    }
+
+    fn sprite_loaded(&mut self, s: usize) {
+        self.shifts[s] = 0;
+        self.loaded[s] = self.k;
+    }
+
+    fn sprite_begins(&mut self, s: usize, x: u16) {
+        self.x[s] = x;
+        self.began[s] = self.k;
+    }
+
+    fn sprite_sampled(&mut self, s: usize) {
+        self.sampled[s] = self.shifts[s];
+    }
+
+    fn sprite_shifted(&mut self, s: usize) {
+        self.shifts[s] = self.shifts[s].saturating_add(1);
+    }
+
+    fn sprites(&mut self, i: usize, mask: u8, top: usize, bits: u8, code: Option<u8>, controls: [u8; 3]) {
+        let p = &mut self.now[i];
+        p.controls = controls;
+        (p.sprites, p.top, p.top_bits, p.sprite_shows) = (mask, top, bits, code.is_some());
+        (p.sprite_pixel, p.sprite_x, p.loaded, p.began) = (self.sampled, self.x, self.loaded, self.began);
+        p.code = code.unwrap_or(p.code);
+    }
+
+    fn border(&mut self, from: usize, to: usize, vertical: bool) {
+        for p in &mut self.now[from..to] {
+            (p.code, p.border) = (COL_D020, Some(vertical));
+        }
+    }
+
+    fn shown(&mut self, grey: bool) {
+        let (k, i) = self.want;
+        if self.armed && self.k == k as i32 {
+            self.found = Some(Seen { grey: grey && i == 0, ..self.before[i] });
+        }
+    }
+}
+
 /// The draw pipeline's state (VICE's statics in vicii-draw-cycle.c).
 #[derive(Clone)]
 pub(crate) struct Draw {
@@ -429,7 +594,12 @@ impl Draw {
 
     /// Draw raster line `line` from its record: PIC_W pixels into `out` (if given); the
     /// sprite collisions found are left in `ss` and `sb`.
-    pub fn line(&mut self, line: u16, rec: &LineRec, mut out: Option<&mut [u8]>) {
+    pub fn line(&mut self, line: u16, rec: &LineRec, out: Option<&mut [u8]>) {
+        self.line_watched(line, rec, out, &mut ());
+    }
+
+    /// `line` with somebody watching.
+    pub fn line_watched<W: Watcher>(&mut self, line: u16, rec: &LineRec, mut out: Option<&mut [u8]>, watch: &mut W) {
         let (mut ss, mut sb) = (0, 0);
         self.regs = rec.regs;
         self.border = rec.border;
@@ -442,16 +612,17 @@ impl Draw {
                 w += 1;
             }
             let (r11, r16) = (self.regs[0x11], self.regs[0x16]);
+            watch.cycle(k);
             self.border.edges(k, line, r11, r16);
-            self.graphics8(f, k, rec);
+            self.graphics8(f, k, rec, watch);
             self.ss = 0;
             self.sb = 0;
-            self.sprites8(f, rec);
+            self.sprites8(f, rec, watch);
             (self.ss_at[k], self.sb_at[k]) = (self.ss, self.sb);
             ss |= self.ss;
             sb |= self.sb;
-            self.border8();
-            self.colors8(k, out.as_deref_mut());
+            self.border8(watch);
+            self.colors8(k, out.as_deref_mut(), watch);
             self.border.rows(k, line, r11);
         }
         // a write in the last cycle: the colour is resolved in the next line's draws
@@ -502,7 +673,7 @@ impl Draw {
             if !plain {
                 let (r11, r16) = (self.regs[0x11], self.regs[0x16]);
                 self.border.edges(k, line, r11, r16);
-                self.graphics8(f, k, rec);
+                self.graphics8(f, k, rec, &mut ());
                 self.border.rows(k, line, r11);
             }
             if self.sprite_active == 0 && !f.spr_disp && !self.may_start(f.xpos) {
@@ -513,7 +684,7 @@ impl Draw {
                 self.pri = std::array::from_fn(|i| foreground[k] >> (7 - i) & 1);
             }
             (self.ss, self.sb) = (0, 0);
-            self.sprites8(f, rec);
+            self.sprites8(f, rec, &mut ());
             (self.ss_at[k], self.sb_at[k]) = (self.ss, self.sb);
         }
         if no_sprite {
@@ -641,12 +812,13 @@ impl Draw {
     // ------------------------------------------------------------ graphics
 
     #[inline]
-    fn graphics(&mut self, i: u8) {
+    fn graphics<W: Watcher>(&mut self, i: u8, watch: &mut W) {
         if i == self.xscroll_pipe {
             self.vbuf = self.vbuf_pipe1;
             self.cbuf = self.cbuf_pipe1;
             self.gbuf = self.gbuf_pipe1;
             self.gbuf_mc_flop = true;
+            watch.taken();
         }
         let mc_or_attr = self.vmode11_pipe & 8 != 0 || self.cbuf & 8 != 0;
         if self.vmode16_pipe2 != 0 {
@@ -678,29 +850,30 @@ impl Draw {
             c => c,
         };
         self.render[i as usize] = cc;
+        watch.graphic(i as usize, vmode, px, cc);
         self.pri[i as usize] = px & 2;
     }
 
-    fn graphics8(&mut self, f: Flags, k: usize, rec: &LineRec) {
+    fn graphics8<W: Watcher>(&mut self, f: Flags, k: usize, rec: &LineRec, watch: &mut W) {
         for i in 0..4 {
-            self.graphics(i);
+            self.graphics(i, watch);
         }
         self.vmode16_pipe = (self.regs[0x16] & 0x10) >> 2;
         let r11 = (self.regs[0x11] & 0x60) >> 2;
         if self.old {
             self.vmode11_pipe |= r11; // the 6569 switches a mode on here, off two pixels later
         }
-        self.graphics(4);
-        self.graphics(5);
+        self.graphics(4, watch);
+        self.graphics(5, watch);
         if self.old {
             self.vmode11_pipe = r11;
         }
-        self.graphics(6);
+        self.graphics(6, watch);
         if self.vmode16_pipe != 0 && self.vmode16_pipe2 == 0 {
             self.gbuf_mc_flop = false;
         }
         self.vmode16_pipe2 = self.vmode16_pipe;
-        self.graphics(7);
+        self.graphics(7, watch);
         self.vmode11_pipe = r11;
 
         self.vbuf_pipe1 = self.vbuf_pipe0;
@@ -713,22 +886,25 @@ impl Draw {
             if rec.idle & (1 << col) != 0 {
                 self.vbuf_pipe0 = 0;
                 self.cbuf_pipe0 = 0;
+                watch.piped(Some((col, None)));
             } else {
                 let m = self.dmli.min(39);
                 self.vbuf_pipe0 = rec.codes[m];
                 self.cbuf_pipe0 = rec.colors[m];
                 self.dmli += 1;
+                watch.piped(Some((col, Some(m))));
             }
         } else {
             self.gbuf_pipe0 = 0;
             self.dmli = 0;
+            watch.piped(None);
         }
     }
 
     // ------------------------------------------------------------ sprites
 
     #[inline]
-    fn trigger(&mut self, xpos: u16, candidates: u8) {
+    fn trigger<W: Watcher>(&mut self, xpos: u16, candidates: u8, watch: &mut W) {
         if candidates & self.sprite_pending == 0 {
             return;
         }
@@ -741,12 +917,13 @@ impl Draw {
                 self.sbuf_expx_flops |= m;
                 self.sbuf_mc_flops |= m;
                 self.sprite_active |= m;
+                watch.sprite_begins(s, xpos);
             }
         }
     }
 
     #[inline]
-    fn sprites(&mut self, i: usize) {
+    fn sprites<W: Watcher>(&mut self, i: usize, watch: &mut W) {
         if self.sprite_active == 0 {
             return;
         }
@@ -766,11 +943,14 @@ impl Draw {
                     if self.sprite_mc & m != 0 {
                         if self.sbuf_mc_flops & m != 0 {
                             self.sbuf_pixel[s] = ((self.sbuf[s] >> 22) & 3) as u8;
+                            watch.sprite_sampled(s);
                         }
                         self.sbuf_mc_flops ^= m;
                     } else {
                         self.sbuf_pixel[s] = (((self.sbuf[s] >> 23) & 1) << 1) as u8;
+                        watch.sprite_sampled(s);
                     }
+                    watch.sprite_shifted(s);
                     self.sbuf[s] <<= 1; // a u32 as in VICE: bits above 23 keep the sprite active a while
                 }
                 if self.sprite_expx & m != 0 {
@@ -786,13 +966,16 @@ impl Draw {
         }
         if let Some(s) = top {
             let fg = self.pri[i] != 0;
-            if !(fg && self.sprite_pri & (1 << s) != 0) {
+            let shows = !(fg && self.sprite_pri & (1 << s) != 0);
+            if shows {
                 self.render[i] = match self.sbuf_pixel[s] {
                     1 => COL_D025,
                     2 => COL_D027 + s as u8,
                     _ => COL_D026,
                 };
             }
+            let controls = [self.sprite_pri, self.sprite_mc, self.sprite_expx];
+            watch.sprites(i, mask, s, self.sbuf_pixel[s], shows.then_some(self.render[i]), controls);
             if fg {
                 self.sb |= mask;
             }
@@ -802,7 +985,7 @@ impl Draw {
         }
     }
 
-    fn sprites8(&mut self, f: Flags, rec: &LineRec) {
+    fn sprites8<W: Watcher>(&mut self, f: Flags, rec: &LineRec, watch: &mut W) {
         let dma0 = if f.ptr != 0 { 1u8 << (f.ptr - 1) } else { 0 };
         let dma2 = if f.dma != 0 { 1u8 << (f.dma - 1) } else { 0 };
         let mut candidates = 0u8;
@@ -812,69 +995,74 @@ impl Draw {
             }
         }
         let x = f.xpos;
-        self.trigger(x, candidates);
-        self.sprites(0);
-        self.trigger(x + 1, candidates);
-        self.sprites(1);
+        self.trigger(x, candidates, watch);
+        self.sprites(0, watch);
+        self.trigger(x + 1, candidates, watch);
+        self.sprites(1, watch);
         self.sprite_active &= !dma2;
-        self.trigger(x + 2, candidates);
-        self.sprites(2);
+        self.trigger(x + 2, candidates, watch);
+        self.sprites(2, watch);
         self.sprite_halt |= dma0;
-        self.trigger(x + 3, candidates);
-        self.sprites(3);
+        self.trigger(x + 3, candidates, watch);
+        self.sprites(3, watch);
         if f.spr_disp {
             self.sprite_pending = rec.spr_on_next;
         }
         if f.dma != 0 {
             let s = (f.dma - 1) as usize;
             self.sbuf[s] = self.loaded(s, rec);
+            watch.sprite_loaded(s);
         }
-        self.trigger(x + 4, candidates);
-        self.sprites(4);
-        self.trigger(x + 5, candidates);
-        self.sprites(5);
+        self.trigger(x + 4, candidates, watch);
+        self.sprites(4, watch);
+        self.trigger(x + 5, candidates, watch);
+        self.sprites(5, watch);
         if self.old {
             self.sprite_pri = self.regs[0x1b];
             self.sprite_expx = self.regs[0x1d];
         } else {
             self.sprites_take_registers();
         }
-        self.trigger(x + 6, candidates);
-        self.sprites(6);
+        self.trigger(x + 6, candidates, watch);
+        self.sprites(6, watch);
         if self.old {
             self.sprites_take_mc();
         }
         self.sprite_halt &= !dma2;
-        self.trigger(x + 7, candidates);
-        self.sprites(7);
+        self.trigger(x + 7, candidates, watch);
+        self.sprites(7, watch);
         self.sprite_x_pipe = sprite_xs(&self.regs);
     }
 
     // ------------------------------------------------------------ border and colours
 
-    fn border8(&mut self) {
+    fn border8<W: Watcher>(&mut self, watch: &mut W) {
         let (state, main) = (self.border.state, self.border.main);
         if !state && !main {
             return;
         }
         if state && main {
             self.render = [COL_D020; 8];
+            watch.border(0, 8, self.border.vb);
             return;
         }
         let n = if self.regs[0x16] & 8 != 0 { 8 } else { 7 };
         if state {
             self.render[..n].fill(COL_D020);
+            watch.border(0, n, self.border.vb);
         }
         self.border.state = main;
         if n == 7 && main {
             self.render[7] = COL_D020;
+            watch.border(7, 8, self.border.vb);
         }
     }
 
-    fn colors8(&mut self, k: usize, mut out: Option<&mut [u8]>) {
+    fn colors8<W: Watcher>(&mut self, k: usize, mut out: Option<&mut [u8]>, watch: &mut W) {
         if self.last_color_reg != 0xff {
             self.cregs[self.last_color_reg as usize] = self.last_color_value;
         }
+        watch.shown(!self.old && self.pixel[0] == self.last_color_reg);
         if self.old {
             // the 6569 looks a colour up seven pixels later: the first pixel shown was
             // looked up by the draw before
@@ -1019,10 +1207,10 @@ mod tests {
     #[test]
     fn collisions_alone_are_those_of_the_picture() {
         let (mut found, mut none) = ([0u32; 2], 0u32);
-        for seed in 1..=120 {
+        for seed in 1..=120u64 {
             let old = seed % 60 > 40;
             let video = [Video::Pal, Video::Ntsc, Video::OldNtsc, Video::Pal][seed as usize / 31];
-            let mut r = Rand(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut r = Rand(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut rec = EMPTY_LINE;
             rec.regs = std::array::from_fn(|i| if i < 16 { r.to(256) as u8 } else { 0 });
             (rec.regs[0x11], rec.regs[0x16]) = (0x1b, 8);

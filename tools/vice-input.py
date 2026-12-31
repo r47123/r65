@@ -52,6 +52,9 @@ def read_log(path):
             if line.startswith("#") or not line.strip():
                 continue
             k, clock, pc, raster, cycle, what, *values = line.split()
+            if what == "disk":
+                sys.exit(f"{path}: the run changed disks (cycle {clock}); VICE's binary monitor has "
+                         "no command for that, so this run cannot be repeated in VICE here")
             events.append((int(k), int(clock), int(pc, 16), int(raster), int(cycle), what, values))
     return events
 

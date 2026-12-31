@@ -604,10 +604,8 @@ pub struct Sid {
 
 crate::state::walk_fields!(Sid {
     clock_hz, model, regs, env, osc, clock, bus, bus_at, noise_seed,
-} skip {
-    audio,
 } tools {
-    heard,
+    heard, audio,
 });
 
 /// The SID's sound as VICE 3.10 renders it (`crate::sidsound`, reSID 1.0 with the new
@@ -623,6 +621,35 @@ pub struct Audio {
     ext: crate::sidsound::ExternalFilter,
     resampler: crate::sidsound::Resampler,
     pub samples: Vec<i16>,
+}
+
+/// Only for a loaded state, which then says what it is.
+impl Default for Audio {
+    fn default() -> Self {
+        Audio::new(Model::default(), 8_000, 0)
+    }
+}
+
+/// All but the samples: a recording that goes on in a loaded machine gives the samples this
+/// one would have given from there on.
+impl crate::state::Walk for Audio {
+    fn walk(&mut self, w: &mut crate::state::Walker) {
+        let (mut model, mut rate, mut clock_hz) = (self.filter.model(), self.rate, self.resampler.clock_hz);
+        w.field("model", &mut model);
+        w.field("rate", &mut rate);
+        w.field("clock_hz", &mut clock_hz);
+        if w.loading() {
+            if !(8_000..=96_000).contains(&rate) || !(900_000..1_100_000).contains(&clock_hz) {
+                return w.fail("no such recording");
+            }
+            *self = Audio::new(model, rate, 0);
+            self.resampler = crate::sidsound::Resampler::with_clock(model, rate, clock_hz);
+        }
+        w.field("start", &mut self.start);
+        w.field("filter", &mut self.filter);
+        w.field("ext", &mut self.ext);
+        w.field("resampler", &mut self.resampler);
+    }
 }
 
 impl std::fmt::Debug for Audio {
@@ -689,6 +716,11 @@ impl Audio {
     /// normal render is what the volume writes add: digis, fades.
     pub fn fix_volume(&mut self, v: u8) {
         self.filter.set_fixed_volume(Some(v));
+    }
+
+    /// The end of `fix_volume`: the volume is $D418's again.
+    pub fn free_volume(&mut self) {
+        self.filter.set_fixed_volume(None);
     }
 
     /// The samples as a 16-bit mono WAV file.
@@ -819,7 +851,7 @@ impl Sid {
                     let o = &mut self.osc[v];
                     if o.waveform != 0 {
                         let ix = ((o.acc ^ (!src & o.ring_msb_mask)) >> 12) & 0xfff;
-                        if o.waveform & 3 != 0 {
+                        if o.waveform & 3 != 0 && m == Model::Mos8580 {
                             o.tri_saw_pipe = base_wave(m, o.waveform, ix);
                         }
                     }
@@ -1059,8 +1091,8 @@ mod tests {
                 for v in 0..3 {
                     let (x, y) = (&a.osc[v], &b.osc[v]);
                     assert_eq!(
-                        (x.acc, x.shift, x.out, x.osc3, x.pulse, x.shift_pipe, x.floating_ttl, x.shift_reset),
-                        (y.acc, y.shift, y.out, y.osc3, y.pulse, y.shift_pipe, y.floating_ttl, y.shift_reset),
+                        (x.acc, x.shift, x.out, x.osc3, x.pulse, x.shift_pipe, x.floating_ttl, x.shift_reset, x.tri_saw_pipe),
+                        (y.acc, y.shift, y.out, y.osc3, y.pulse, y.shift_pipe, y.floating_ttl, y.shift_reset, y.tri_saw_pipe),
                         "{model:?}, voice {v}, cycle {t}"
                     );
                 }

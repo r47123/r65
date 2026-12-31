@@ -24,7 +24,10 @@
 //! begins. The lines with an `@` wait for each other: each begins to look (and to count)
 //! when the one before it has happened, whatever the frame lines do meanwhile.
 
+use std::path::{Path, PathBuf};
+
 use crate::c64::{C64Bus, C64, KEY_NAMES};
+use crate::gcr::GcrDisk;
 use crate::profile::Labels;
 use crate::screen::Pattern;
 
@@ -40,9 +43,14 @@ pub enum Action {
     Type(Vec<u8>),
     /// These bytes written from an address on (`C64Bus::poke`).
     Poke { addr: u16, bytes: Vec<u8> },
+    /// The disk of that name put into the drive, None: taken out
+    /// ([`C64Bus::change_disk`]).
+    Disk(Option<String>),
 }
 
 impl Action {
+    /// Panics if a disk is wanted that the drive does not have ([`Script::read_disks`]
+    /// gives it those a script names).
     pub fn apply(&self, bus: &mut C64Bus) {
         if let Some(log) = &mut bus.input_log {
             log.push(self.clone());
@@ -62,6 +70,7 @@ impl Action {
                     bus.poke(addr.wrapping_add(i as u16), v);
                 }
             }
+            Action::Disk(name) => bus.change_disk(name.as_deref()).unwrap_or_else(|e| panic!("{e}")),
         }
     }
 }
@@ -87,6 +96,10 @@ struct Wait {
     /// And as the frame begins that lies this many frames later.
     later: Vec<(u64, Action)>,
 }
+
+/// Bytes the disks of one machine may take: some 400 of them, and a saved state still
+/// holds them all.
+const MOST_DISKS: usize = 200 << 20;
 
 /// A wait that is over: its line's `@…`, and when (frames as the script counts them).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +182,59 @@ impl Script {
         self.waits.extend(other.waits);
     }
 
+    /// Read the disks this script puts in and lay them beside the machine's drive
+    /// ([`Drive1541::shelve`](crate::drive1541::Drive1541::shelve)); before the first step.
+    /// `first` is the file whose disk is in the drive now, if there is one: a script that
+    /// names it means that disk. A file is one disk however it is written (`a.d64`,
+    /// `./a.d64`): it keeps the first spelling. A disk that is in the drive or beside it under
+    /// that name (a loaded state's) is not read again: it stays as it was left. `read` reads
+    /// a file. The files themselves are never written to. Without a drive, a script that
+    /// changes disks is an error here.
+    pub fn read_disks(
+        &mut self,
+        m: &mut C64,
+        first: Option<&Path>,
+        read: impl Fn(&Path) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        if self.changes_disks() && m.bus.drive.is_none() {
+            return Err("a script that changes disks needs a drive".into());
+        }
+        let place = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let actions = self.timed.iter_mut().map(|(_, a)| a);
+        let waits = self.waits.iter_mut().flat_map(|w| w.now.iter_mut().chain(w.later.iter_mut().map(|(_, a)| a)));
+        let mut names: Vec<&mut String> =
+            actions.chain(waits).filter_map(|a| if let Action::Disk(Some(n)) = a { Some(n) } else { None }).collect();
+        let Some(drive) = m.bus.drive.as_mut() else { return Ok(()) };
+        if let Some(f) = first {
+            drive.name_disk(&f.to_string_lossy());
+        }
+        // the ones it has (a loaded state's too) are not read again
+        let mut known: Vec<(PathBuf, String)> =
+            drive.disk_list().iter().filter(|(n, _)| !n.is_empty()).map(|(n, _)| (place(Path::new(n)), n.to_string())).collect();
+        let mut bytes: usize = drive.disk_list().iter().map(|(_, g)| g.bytes()).sum();
+        for n in &mut names {
+            let at = place(Path::new(n.as_str()));
+            if let Some((_, name)) = known.iter().find(|(p, _)| *p == at) {
+                **n = name.clone();
+                continue;
+            }
+            let disk = GcrDisk::from_image(&read(Path::new(n.as_str()))?).map_err(|e| format!("{n}: {e}"))?;
+            bytes += disk.bytes();
+            if bytes > MOST_DISKS {
+                return Err(format!("{n}: too many disks for one machine: they take more than {} MB of memory", MOST_DISKS >> 20));
+            }
+            drive.shelve(n, disk);
+            known.push((at, n.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Does it take a disk out or put one in?
+    pub fn changes_disks(&self) -> bool {
+        let waits = self.waits.iter().flat_map(|w| w.now.iter().chain(w.later.iter().map(|(_, a)| a)));
+        self.timed.iter().map(|(_, a)| a).chain(waits).any(|a| matches!(a, Action::Disk(_)))
+    }
+
     /// Wait, after all that is there, for the `n`th arrival at an address; nothing is done then.
     pub(crate) fn wait_for_arrival(&mut self, pc: u16, n: u64) {
         self.waits.push(Wait { head: format!("@${pc:04x}:{n}"), event: Event::Arrival { pc, n }, now: vec![], later: vec![] });
@@ -181,7 +247,7 @@ impl Script {
         let due = m.bus.frame != self.frame
             || match self.waits.get(self.happened.len()).map(|w| &w.event) {
                 Some(Event::Arrival { pc, .. }) => *pc == m.cpu.pc,
-                Some(Event::Read { .. }) => m.bus.read_wait.as_ref().is_none_or(|w| w.done.is_some()),
+                Some(Event::Read { .. }) => m.bus.read_wait.as_ref().is_none_or(|w| !w.done.is_empty()),
                 _ => false,
             }
             || self.start.is_none();
@@ -197,6 +263,9 @@ impl Script {
         let start = *self.start.get_or_insert(m.bus.frame);
         self.frame = m.bus.frame;
         let frame = m.bus.frame.saturating_sub(start);
+        // a read in the instruction before: what is counted from it can be due already, and
+        // before what else is (a transfer of the RAM expansion takes frames)
+        self.reads_over(start, m);
         if begins {
             self.timed_up_to(frame, m);
         }
@@ -225,15 +294,16 @@ impl Script {
                     }
                     (m.bus.frame, m.bus.clock)
                 }
-                Event::Read { addr, n } => match m.bus.read_wait.as_ref().map(|r| r.done) {
-                    Some(Some(at)) => {
-                        m.bus.read_wait = None;
-                        at
-                    }
-                    Some(None) => return,
+                Event::Read { .. } => match Self::read_over(m) {
+                    Some(at) => at,
+                    None if m.bus.read_wait.is_some() => return,
                     None => {
-                        let (addr, left, actions) = (*addr, *n, w.now.clone());
-                        m.bus.read_wait = Some(Box::new(crate::c64::ReadWait { addr, left, actions, done: None }));
+                        // and the waits for reads right behind it
+                        let open = self.waits[self.happened.len()..].iter().map_while(|w| match w.event {
+                            Event::Read { addr, n } => Some((addr, n, w.now.clone())),
+                            _ => None,
+                        });
+                        m.bus.read_wait = Some(Box::new(crate::c64::ReadWait { open: open.collect(), done: Default::default() }));
                         return;
                     }
                 },
@@ -242,19 +312,65 @@ impl Script {
             if !matches!(w.event, Event::Read { .. }) {
                 w.now.iter().for_each(|a| a.apply(&mut m.bus));
             }
-            let f = at.0.saturating_sub(start);
-            for (n, a) in &w.later {
-                let due = f.saturating_add(*n);
-                let i = self.next + self.timed[self.next..].partition_point(|(t, _)| *t <= due);
-                self.timed.insert(i, (due, a.clone()));
-            }
-            self.happened.push(Happened { what: w.head.clone(), frame: f, clock: at.1 });
-            let next = self.waits.get(self.happened.len());
-            self.stale = matches!((&w.event, next.map(|w| &w.event)), (Event::Text(a), Some(Event::Text(b))) if a == b);
-            self.seen = 0;
+            self.over(at, start);
             // a read can lie in the frame before: what came due at this one's start
             self.timed_up_to(frame, m);
         }
+    }
+
+    /// The next of the waits for a read that is over: when.
+    fn read_over(m: &mut C64) -> Option<(u64, u64)> {
+        let w = m.bus.read_wait.as_mut()?;
+        let at = w.done.pop_front();
+        if w.done.is_empty() && w.open.is_empty() {
+            m.bus.read_wait = None;
+        }
+        at
+    }
+
+    /// The current wait is over.
+    fn over(&mut self, at: (u64, u64), start: u64) {
+        let i = self.happened.len();
+        let (w, f) = (&self.waits[i], at.0.saturating_sub(start));
+        for (n, a) in &w.later {
+            let due = f.saturating_add(*n);
+            let i = self.next + self.timed[self.next..].partition_point(|(t, _)| *t <= due);
+            self.timed.insert(i, (due, a.clone()));
+        }
+        self.happened.push(Happened { what: w.head.clone(), frame: f, clock: at.1 });
+        self.stale = matches!((&w.event, self.waits.get(i + 1).map(|w| &w.event)), (Event::Text(a), Some(Event::Text(b))) if a == b);
+        self.seen = 0;
+    }
+
+    /// The run is over, or stops for a look: take note of the reads its last instruction made,
+    /// so that [`happened`](Self::happened) has them. Nothing is carried out.
+    pub fn finish(&mut self, m: &mut C64) {
+        self.reads_over(self.start.unwrap_or(m.bus.frame), m);
+    }
+
+    fn reads_over(&mut self, start: u64, m: &mut C64) {
+        while matches!(self.waits.get(self.happened.len()), Some(Wait { event: Event::Read { .. }, .. }))
+            && let Some(at) = Self::read_over(m)
+        {
+            self.over(at, start);
+        }
+    }
+
+    /// What a copy of it takes in memory, about.
+    pub(crate) fn bytes(&self) -> usize {
+        let one = |a: &Action| {
+            size_of::<(u64, Action)>()
+                + match a {
+                    Action::Type(b) | Action::Poke { bytes: b, .. } => b.len(),
+                    Action::Keys(k) => k.iter().map(|k| k.len() + size_of::<String>()).sum(),
+                    Action::Disk(n) => n.as_ref().map_or(0, String::len),
+                    Action::Joy { .. } => 0,
+                }
+        };
+        let waits = self.waits.iter().map(|w| {
+            size_of::<Wait>() + w.head.len() + w.now.iter().map(one).sum::<usize>() + w.later.iter().map(|(_, a)| one(a)).sum::<usize>()
+        });
+        self.timed.iter().map(|(_, a)| one(a)).sum::<usize>() + waits.sum::<usize>()
     }
 
     fn timed_up_to(&mut self, frame: u64, m: &mut C64) {
@@ -270,6 +386,7 @@ impl Script {
             self.poll(m);
             m.step();
         }
+        self.finish(m);
     }
 
     /// The waits that are over, in order.
@@ -414,7 +531,13 @@ pub(crate) fn parse_action(rest: &str, labels: &Labels) -> Result<Action, String
             Action::Type(type_bytes(text)?)
         }
         "poke" => parse_poke(value, labels)?,
-        _ => return Err("devices are joy1, joy2, keys, type, poke".into()),
+        "disk" if value == "-" => Action::Disk(None),
+        "disk" => {
+            // a name with a `;` or `#` in it is written in quotes
+            let quoted = value.len() > 2 && value.starts_with('"') && value.ends_with('"');
+            Action::Disk(Some(if quoted { &value[1..value.len() - 1] } else { value }.to_string()))
+        }
+        _ => return Err("devices are joy1, joy2, keys, type, poke, disk".into()),
     })
 }
 
@@ -455,10 +578,10 @@ fn split_lines(script: &str, inline: bool) -> Vec<(usize, String)> {
     lines
 }
 
-/// Is the line so far `FRAME type ` (so a quote now may open a quoted text)?
+/// Is the line so far `FRAME type ` or `FRAME disk ` (so a quote now may open a quoted text)?
 fn opens_type_text(cur: &str) -> bool {
     let cur = cur.trim_start();
-    cur[head_len(cur)..].trim() == "type" && cur.ends_with(char::is_whitespace)
+    matches!(cur[head_len(cur)..].trim(), "type" | "disk") && cur.ends_with(char::is_whitespace)
 }
 
 /// The closing quote of a quoted `type` text opened at `open`: the next quote (not after a
@@ -657,5 +780,53 @@ mod tests {
         assert_eq!(s.timed.iter().map(|t| t.0).collect::<Vec<_>>(), [50, 51, 100, 110, 115]);
         let s = Script::parse("@$0810 joy2 fire\n+0 keys a\n+10 joy2 -\n+5 joy2 up\n").unwrap();
         assert_eq!((s.waits[0].now.len(), s.waits[0].later.iter().map(|l| l.0).collect::<Vec<_>>()), (2, vec![10, 15]));
+    }
+
+    #[test]
+    fn disk_lines_parse() {
+        let disk = |s: &str| Action::Disk(Some(s.to_string()));
+        assert_eq!(parse_input("5 disk b.d64;6 disk -", true).unwrap(), [(5, disk("b.d64")), (6, Action::Disk(None))]);
+        assert_eq!(parse_input("5 disk my games/side 2.d64 # note", false).unwrap(), [(5, disk("my games/side 2.d64"))]);
+        // `;` and `#` in a name need quotes
+        assert_eq!(
+            parse_input("5 disk \"a;b #2.d64\";6 disk c.d64", true).unwrap(),
+            [(5, disk("a;b #2.d64")), (6, disk("c.d64"))]
+        );
+        assert!(parse_input("5 disk", true).is_err());
+        assert!(!Script::parse("5 joy2 fire").unwrap().changes_disks());
+        for s in ["5 disk -", "@$0810 disk b.d64", "@$0810 keys a\n+5 disk b.d64"] {
+            assert!(Script::parse(s).unwrap().changes_disks(), "{s}");
+        }
+    }
+
+    /// One file is one disk, however its name is written, and is read once.
+    #[test]
+    fn a_disk_file_is_one_disk() {
+        let Ok(roms) = crate::c64::Roms::find() else { return };
+        let dir = std::env::temp_dir().join(format!("r65-disks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.d64", "b.d64"] {
+            std::fs::write(dir.join(n), crate::gcr::format_d64(n.as_bytes(), *b"XY")).unwrap();
+        }
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let text = format!("1 disk {}\n2 disk {}\n@$0810 disk {}\n+5 disk {}\n", at("b.d64"), at("./a.d64"), at("./b.d64"), at("a.d64"));
+        let mut s = Script::parse(&text).unwrap();
+        let mut m = C64::new(roms);
+        let read = std::cell::RefCell::new(Vec::new());
+        let reader = |p: &Path| {
+            read.borrow_mut().push(p.to_path_buf());
+            std::fs::read(p).map_err(|e| e.to_string())
+        };
+        let a = GcrDisk::from_image(&std::fs::read(dir.join("a.d64")).unwrap()).unwrap();
+        assert!(s.read_disks(&mut m, None, reader).unwrap_err().contains("needs a drive"));
+        m.attach_drive(&[0; 0x4000], Some(a)).unwrap();
+        s.read_disks(&mut m, Some(&dir.join("a.d64")), reader).unwrap();
+        assert_eq!(*read.borrow(), [dir.join("b.d64")]);
+        let named = |n: &str| Action::Disk(Some(at(n)));
+        assert_eq!(s.timed.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), [named("b.d64"), named("a.d64")]);
+        assert_eq!((&s.waits[0].now[0], &s.waits[0].later[0].1), (&named("b.d64"), &named("a.d64")));
+        let missing = Script::parse(&format!("1 disk {}", at("c.d64"))).unwrap().read_disks(&mut m, None, reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missing.is_err());
     }
 }

@@ -182,7 +182,7 @@ impl Roms {
     }
 
     pub fn from_dir(dir: &Path) -> std::io::Result<Self> {
-        let rd = |n: &str| std::fs::read(dir.join(n));
+        let rd = |n: &str| crate::files::read(&dir.join(n), 1 << 20, "");
         Self::new(&rd("kernal-901227-03.bin")?, &rd("basic-901226-01.bin")?, &rd("chargen-901225-01.bin")?)
             .map_err(std::io::Error::other)
     }
@@ -1303,6 +1303,14 @@ pub struct Write {
     /// It went to a chip ($D000-$DFFF with the I/O banked in), or to the port at $00/$01;
     /// false: to RAM.
     pub io: bool,
+    /// A transfer of the RAM expansion wrote it, no instruction; `pc` is the instruction
+    /// it held up.
+    pub dma: bool,
+    /// With `dma`: a script or another [`poke`](C64Bus::poke) started it, not the program.
+    pub poked: bool,
+    /// False: it never got there. A cartridge or memory expansion took it for its own
+    /// memory, or a transfer began before it.
+    pub stored: bool,
 }
 
 #[derive(Clone)]
@@ -1310,18 +1318,77 @@ struct WriteLog {
     /// A bit per address.
     on: [u64; 1024],
     pc: u16,
+    /// The opcode that ran last, and the last read of a chip: address and value.
+    op: u8,
+    chip: Option<(u16, u8)>,
+    /// The transfer under way: `Write::poked`.
+    poked: bool,
     writes: Vec<Write>,
+    /// If set: the writes that no instruction made (`poke`, typed keys), whatever is logged.
+    outside: Option<Vec<Write>>,
 }
 
-/// An input script's wait for the CPU's `left`th read of `addr`, before which `actions`
-/// are carried out.
+/// What the VIC fetched (`Fetch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fetched {
+    /// The code and colour of a character, into the matrix buffer's place `j`; `open`:
+    /// nothing was fetched (a badline begun in mid-line).
+    Matrix { j: u8, color: u8, open: bool },
+    /// The 8 pixels of a column.
+    Graphic { col: u8, idle: bool },
+    /// Sprite `n`'s pointer, and byte `i` of its data; `bus`: not from memory.
+    Pointer { n: u8 },
+    Sprite { n: u8, i: u8, bus: bool },
+    /// Sprite `n`'s Y matched: it begins to be fetched.
+    Begins { n: u8 },
+}
+
+/// One fetch of the VIC. A write is seen by it if its clock is lower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fetch {
+    pub clock: u64,
+    pub what: Fetched,
+    /// The address in RAM; for the character ROM the VIC's ($1000-$1FFF, $9000-$9FFF).
+    pub addr: u16,
+    pub place: FetchedFrom,
+    pub value: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchedFrom {
+    Ram,
+    CharRom,
+    Cart,
+}
+
+/// Where the CPU's access to an address goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Space {
+    /// $00, $01.
+    Port,
+    Ram,
+    Rom,
+    Io,
+    Cart,
+}
+
+/// One pixel of the picture `C64Bus::draw` would draw now.
+#[derive(Clone, Copy)]
+pub(crate) struct Pixel {
+    /// Its raster line, and the clock at which that line began.
+    pub line: u16,
+    pub start: u64,
+    pub color: u8,
+    pub seen: crate::vicdraw::Seen,
+}
+
+/// An input script's waits for reads of the CPU, one after the other (two can come within one
+/// instruction): each for the `left`th of `addr`, before which `actions` are carried out.
 #[derive(Clone)]
 pub(crate) struct ReadWait {
-    pub addr: u16,
-    pub left: u64,
-    pub actions: Vec<crate::input::Action>,
-    /// The frame and clock it happened at.
-    pub done: Option<(u64, u64)>,
+    pub open: std::collections::VecDeque<(u16, u64, Vec<crate::input::Action>)>,
+    /// The frame and clock those over happened at, until the script has taken note.
+    pub done: std::collections::VecDeque<(u64, u64)>,
 }
 
 /// `C64Bus::dma`: a RAM expansion's transfer begins with the CPU's next read; it waits for a
@@ -1329,6 +1396,8 @@ pub(crate) struct ReadWait {
 const DMA_NOW: u8 = 1;
 const DMA_AT_FF00: u8 = 2;
 const DMA_BY_FF00: u8 = 4;
+/// With DMA_NOW: a `poke` started it, not the CPU.
+const DMA_BY_POKE: u8 = 8;
 
 /// Everything except the CPU.
 #[derive(Clone)]
@@ -1454,6 +1523,8 @@ pub struct C64Bus {
     iec_fast: u8,
     /// Set by `C64::log_writes`.
     write_log: Option<Box<WriteLog>>,
+    /// Set by `log_fetches`.
+    fetch_log: Option<Box<Vec<Fetch>>>,
     /// An input script waits for a read (`crate::input`).
     pub(crate) read_wait: Option<Box<ReadWait>>,
     /// If set, collects the input actions carried out (c64run --input-log).
@@ -1467,7 +1538,7 @@ crate::state::walk_fields!(C64Bus {
     debug_exit, debug_exit_at, nmi_at, exact, cia_clock, irq_at, irq_was, stall_from, cpu_cycles, bank_glitch,
     iec_pa, iec_fast,
 } skip {
-    roms, picture, sid_log, drive, write_log, read_wait, input_log,
+    roms, picture, sid_log, drive, write_log, fetch_log, read_wait, input_log,
 } tools {
     stolen, sid_writes,
 });
@@ -1551,6 +1622,7 @@ impl C64Bus {
             iec_pa: 0xff,
             iec_fast: 0xff,
             write_log: None,
+            fetch_log: None,
             read_wait: None,
             input_log: None,
             bank_glitch: None,
@@ -1652,7 +1724,61 @@ impl C64Bus {
     /// Write `v` to `addr` as the CPU would (RAM under a ROM, a chip's register where the
     /// I/O is), but in no time: between two instructions, the clock stands still.
     pub fn poke(&mut self, addr: u16, v: u8) {
+        self.log_outside(addr, v);
+        let now = self.dma & (DMA_NOW | DMA_BY_POKE);
+        self.dma &= !now;
         self.store(addr, v);
+        self.dma |= if self.dma & DMA_NOW != 0 { DMA_BY_POKE } else { now };
+    }
+
+    /// Note a write that no instruction makes.
+    fn log_outside(&mut self, addr: u16, new: u8) {
+        if self.write_log.as_ref().is_none_or(|l| l.outside.is_none()) {
+            return;
+        }
+        let io = matches!(self.space(addr), Space::Io | Space::Port);
+        let old = if io { self.peek(addr) } else { self.ram[addr as usize] };
+        let (clock, frame, line, cycle) = (self.clock, self.frame, self.line, self.line_cycle as u8);
+        if let Some(o) = self.write_log.as_mut().and_then(|l| l.outside.as_mut()) {
+            o.push(Write { clock, frame, line, cycle, pc: 0, addr, old, new, io, dma: false, poked: false, stored: true });
+        }
+    }
+
+    /// Where the CPU's reads of `addr` go now.
+    pub(crate) fn space(&self, addr: u16) -> Space {
+        match self.map[(addr >> 12) as usize] {
+            _ if addr < 2 => Space::Port,
+            Page::Ram => Space::Ram,
+            Page::Io => Space::Io,
+            Page::Cart => Space::Cart,
+            _ => Space::Rom,
+        }
+    }
+
+    /// Log every fetch of the VIC from now on (`take_fetches`).
+    pub(crate) fn log_fetches(&mut self) {
+        self.fetch_log = Some(Box::default());
+    }
+
+    pub(crate) fn take_fetches(&mut self) -> Vec<Fetch> {
+        self.fetch_log.take().map(|l| *l).unwrap_or_default()
+    }
+
+    /// Note the fetch of `value` at the VIC's address `a`.
+    #[cold]
+    #[inline(never)]
+    fn log_fetch(&mut self, clock: u64, what: Fetched, half: usize, a: u16, value: u8) {
+        let bank = self.vic_bank();
+        let place = if self.cart.as_ref().is_some_and(|c| c.ultimax(half)) && a & 0x3000 == 0x3000 {
+            FetchedFrom::Cart
+        } else if self.cart.as_ref().is_none_or(|c| !c.ultimax(half)) && bank & 0x4000 == 0 && a & 0x3000 == 0x1000 {
+            FetchedFrom::CharRom
+        } else {
+            FetchedFrom::Ram
+        };
+        if let Some(l) = &mut self.fetch_log {
+            l.push(Fetch { clock, what, addr: bank + (a & 0x3fff), place, value });
+        }
     }
 
     /// What a CPU read of `addr` returns now, without its side effects on this machine:
@@ -1682,8 +1808,10 @@ impl C64Bus {
 
     fn io_read_on_copy(&mut self, addr: u16) -> u8 {
         let kept = (self.sid.audio.take(), self.sid_log.take(), self.write_log.take(), self.read_wait.take());
+        let fetches = self.fetch_log.take();
         let mut copy = self.clone();
         (self.sid.audio, self.sid_log, self.write_log, self.read_wait) = kept;
+        self.fetch_log = fetches;
         copy.io_read(addr)
     }
 
@@ -1728,6 +1856,16 @@ impl C64Bus {
     pub fn set_old_cias(&mut self, old: bool) {
         self.cia1.old = old;
         self.cia2.old = old;
+    }
+
+    /// Are $DF20-$DFFF the RAM expansion's registers again? Not where a cartridge can answer
+    /// there itself.
+    pub(crate) fn reu_mirrors(&self) -> bool {
+        self.reu.is_some() && self.cart.as_ref().is_none_or(|c| !c.answers_df00())
+    }
+
+    pub(crate) fn has_old_vic(&self) -> bool {
+        self.old_vic
     }
 
     /// Which VIC the machine has: that of the older boards (true: 6569, NTSC 6567) or the
@@ -2103,6 +2241,9 @@ impl C64Bus {
     #[cold]
     #[inline(never)]
     fn run_dma(&mut self, pc: u16) {
+        if let Some(l) = &mut self.write_log {
+            l.poked = self.dma & DMA_BY_POKE != 0;
+        }
         self.dma = 0;
         if let Some(mut r) = self.reu.take() {
             r.transfer(self, pc);
@@ -2157,7 +2298,7 @@ impl C64Bus {
 
     pub(crate) fn dma_write(&mut self, addr: u16, v: u8) {
         if self.write_log.is_some() {
-            self.log_write(addr, v);
+            self.log_write(addr, v, true);
         }
         if addr < 2 {
             self.vic_catch_up();
@@ -2235,6 +2376,15 @@ impl C64Bus {
         self.start_line();
     }
 
+    /// Put the disk of that name (`Drive1541::shelve`) into the drive now, or take the one
+    /// in it out (None). Reading works again after about 1.8 s of machine time.
+    pub fn change_disk(&mut self, name: Option<&str>) -> Result<(), String> {
+        let clock = self.clock;
+        let d = self.drive.as_mut().ok_or("there is no drive to change disks in")?;
+        d.execute(clock);
+        d.change(name)
+    }
+
     /// Type PETSCII keys through the KERNAL's keyboard buffer as VICE's `kbdbuf_feed` does:
     /// queued, and up to 10 at a time go into the buffer when it is empty (now, and at
     /// each frame start), so nothing the program has not read yet is overwritten. None go
@@ -2253,9 +2403,12 @@ impl C64Bus {
             return;
         }
         let n = self.key_queue.len().min(10);
-        for (i, k) in self.key_queue.drain(..n).enumerate() {
+        for i in 0..n {
+            let k = self.key_queue.pop_front().unwrap_or(0);
+            self.log_outside(0x277 + i as u16, k);
             self.ram[0x277 + i] = k;
         }
+        self.log_outside(0xc6, n as u8);
         self.ram[0xc6] = n as u8;
     }
 
@@ -2340,6 +2493,11 @@ impl C64Bus {
             } else {
                 (self.vic_fetch(1, bank, matrix + cell), self.color[cell as usize] & 15)
             };
+            if self.fetch_log.is_some() {
+                let what = Fetched::Matrix { j: j as u8, color: self.vl.colors[j], open: i < open };
+                let at = self.clock - self.line_cycle + MATRIX_CYCLE + i as u64;
+                self.log_fetch(at, what, 1, matrix + cell, self.vl.codes[j]);
+            }
         }
     }
 
@@ -2407,10 +2565,11 @@ impl C64Bus {
             // the video mode as it was in the cycle before
             let now = self.vic[0x11];
             let before = if self.vl.d011_at == start + GFX_CYCLE + col as u64 - 1 { self.vl.d011_old } else { now };
-            let byte = if !self.vl.display {
+            let idle = !self.vl.display;
+            let a = if idle {
                 self.vl.rec.idle |= 1 << col;
                 let mode = if self.old_vic { now } else { before };
-                self.vic_read(if mode & 0x40 != 0 { 0x39ff } else { 0x3fff })
+                if mode & 0x40 != 0 { 0x39ff } else { 0x3fff }
             } else {
                 let (vl, d018) = (&mut self.vl, self.vic[0x18] as u16);
                 let (row, code) = ((vl.vc + vl.vmli as u16) & 0x3ff, vl.codes[vl.vmli] as u16);
@@ -2433,8 +2592,13 @@ impl C64Bus {
                         }
                     }
                 }
-                self.vic_read(a)
+                a
             };
+            let byte = self.vic_read(a);
+            if self.fetch_log.is_some() {
+                let what = Fetched::Graphic { col: col as u8, idle };
+                self.log_fetch(start + GFX_CYCLE + col as u64, what, 0, a, byte);
+            }
             let vl = &mut self.vl;
             vl.rec.gfx[col] = byte;
             vl.gcol += 1;
@@ -2459,8 +2623,17 @@ impl C64Bus {
                 for (i, d) in data.iter_mut().enumerate() {
                     *d = self.vic_fetch(i & 1 ^ 1, self.vic_bank(), ptr + ((mc + i as u16) & 63));
                 }
-                if n == 0 && self.vl.s_late0 {
+                let late = n == 0 && self.vl.s_late0;
+                if late {
                     data[0] = self.vl.s_bus[0];
+                }
+                if self.fetch_log.is_some() {
+                    let at = self.vl.s_line + self.video.sprite_fetch() + 2 * n as u64;
+                    self.log_fetch(at, Fetched::Pointer { n: n as u8 }, 0, screen + 0x3f8 + n as u16, (ptr / 64) as u8);
+                    for (i, d) in data.iter().enumerate() {
+                        let what = Fetched::Sprite { n: n as u8, i: i as u8, bus: late && i == 0 };
+                        self.log_fetch(at, what, i & 1 ^ 1, ptr + ((mc + i as u16) & 63), *d);
+                    }
                 }
             }
             self.vl.next[n] = data;
@@ -2708,6 +2881,7 @@ impl C64Bus {
         let (line, v) = (self.line, self.vic);
         let stalls = self.badlines;
         let vl = &mut self.vl;
+        let before = vl.dma;
         vl.spr_check = if first { check + 1 } else { u64::MAX };
         let ba = &SPRITE_BA[self.video as usize];
         if first {
@@ -2732,9 +2906,16 @@ impl C64Bus {
                 vl.ba_next |= ba[n].1;
             }
         }
+        let began = vl.dma & !before;
         vl.s_mc = vl.mcbase;
         vl.s_dma = vl.dma;
         self.set_due();
+        if self.fetch_log.is_some() {
+            let at = self.clock - self.line_cycle + check + !first as u64;
+            for n in (0..8).filter(|n| began >> n & 1 != 0) {
+                self.log_fetch(at, Fetched::Begins { n }, 0, 0, v[2 * n as usize + 1]);
+            }
+        }
     }
 
     /// A $D017 write clears the Y expansion of the sprites in `bits`, whose flip-flops
@@ -2893,9 +3074,6 @@ impl C64Bus {
     }
 
     fn io_read(&mut self, addr: u16) -> u8 {
-        if self.read_wait.is_some() {
-            self.waited_read(addr);
-        }
         if matches!(addr, 0xd000..=0xd3ff) && matches!(addr & 0x3f, 0x1e | 0x1f) {
             self.collisions_on();
             self.collisions_to_now();
@@ -2969,6 +3147,7 @@ impl C64Bus {
 
     fn io_write(&mut self, addr: u16, v: u8) {
         if self.cart.is_some() && matches!(addr, 0xd100..=0xd1ff | 0xde00..=0xdfff) && self.cart_takes(addr, v) {
+            self.not_stored(addr);
             return;
         }
         match addr {
@@ -3081,7 +3260,7 @@ impl C64Bus {
                     match r.write(addr, v) {
                         Start::No => {}
                         Start::Now => self.dma = DMA_NOW,
-                        Start::AtFf00 => self.dma = self.dma & DMA_NOW | DMA_AT_FF00,
+                        Start::AtFf00 => self.dma = self.dma & (DMA_NOW | DMA_BY_POKE) | DMA_AT_FF00,
                     }
                     self.irq_changed(self.clock + 1);
                 }
@@ -3168,7 +3347,16 @@ impl Bus for C64Bus {
         }
         let v = match self.map[(addr >> 12) as usize] {
             Page::Ram if addr > 1 => self.ram[addr as usize],
-            Page::Io => self.io_read(addr),
+            Page::Io => {
+                if self.read_wait.is_some() {
+                    self.waited_read(addr); // (not a transfer's read)
+                }
+                let v = self.io_read(addr);
+                if let Some(l) = &mut self.write_log {
+                    l.chip = Some((addr, v));
+                }
+                v
+            }
             Page::Cart => self.cart_read(addr),
             _ => self.peek(addr),
         };
@@ -3184,10 +3372,12 @@ impl Bus for C64Bus {
             self.cpu_access(addr, true);
         }
         if self.write_log.is_some() {
-            self.log_write(addr, v);
+            self.log_write(addr, v, false);
         }
         if self.dma == 0 || !self.write_before_dma(addr) {
             self.store(addr, v);
+        } else {
+            self.not_stored(addr);
         }
         if self.exact {
             self.advance(1);
@@ -3221,12 +3411,14 @@ impl C64Bus {
     /// Note the write that is about to happen, if its address is logged.
     #[cold]
     #[inline(never)]
-    fn log_write(&mut self, addr: u16, new: u8) {
+    fn log_write(&mut self, addr: u16, new: u8, dma: bool) {
         if !self.write_log.as_ref().is_some_and(|l| l.on[(addr >> 6) as usize] >> (addr & 63) & 1 != 0) {
             return;
         }
-        let io = addr < 2 || self.map[(addr >> 12) as usize] == Page::Io;
+        // (a transfer to $00 or $01 goes to the RAM there)
+        let io = if addr < 2 { !dma } else { self.map[(addr >> 12) as usize] == Page::Io };
         let old = match addr {
+            _ if dma && !io => self.ram[addr as usize],
             0 => self.port_ddr,
             1 => self.port,
             _ if !io => self.ram[addr as usize],
@@ -3243,8 +3435,34 @@ impl C64Bus {
         };
         let (clock, frame, line, cycle) = (self.clock, self.frame, self.line, self.line_cycle as u8);
         if let Some(l) = &mut self.write_log {
-            l.writes.push(Write { clock, frame, line, cycle, pc: l.pc, addr, old, new, io });
+            l.writes.push(Write { clock, frame, line, cycle, pc: l.pc, addr, old, new, io, dma, poked: dma && l.poked, stored: true });
         }
+    }
+
+    /// The write to `addr` in this cycle did not get there.
+    #[cold]
+    #[inline(never)]
+    fn not_stored(&mut self, addr: u16) {
+        let Some(l) = &mut self.write_log else { return };
+        for v in [Some(&mut l.writes), l.outside.as_mut()] {
+            if let Some(w) = v.and_then(|v| v.last_mut())
+                && (w.addr, w.clock) == (addr, self.clock)
+            {
+                w.stored = false;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn log_op(&mut self, op: u8) {
+        if let Some(l) = &mut self.write_log {
+            l.op = op;
+        }
+    }
+
+    /// The bytes of what sits in the expansion port: a copy of the machine has them too.
+    pub(crate) fn expansion_bytes(&self) -> usize {
+        self.reu.as_ref().map_or(0, |r| r.bytes()) + self.cart.as_ref().map_or(0, |c| c.bytes())
     }
 
     #[inline(always)]
@@ -3259,13 +3477,12 @@ impl C64Bus {
     #[inline(never)]
     fn waited_read(&mut self, addr: u16) {
         let Some(w) = &mut self.read_wait else { return };
-        if w.addr != addr || w.done.is_some() {
-            return;
-        }
-        w.left = w.left.saturating_sub(1);
-        if w.left == 0 {
-            w.done = Some((self.frame, self.clock));
-            for a in std::mem::take(&mut w.actions) {
+        let Some((_, left, _)) = w.open.front_mut().filter(|w| w.0 == addr) else { return };
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            let (_, _, actions) = w.open.pop_front().unwrap();
+            w.done.push_back((self.frame, self.clock));
+            for a in actions {
                 a.apply(self);
             }
         }
@@ -3309,6 +3526,7 @@ impl C64Bus {
             _ if self.map[(addr >> 12) as usize] == Page::Io => self.io_write(addr, v),
             _ => {
                 if self.cart.is_some() && !self.cart_write(addr, v) {
+                    self.not_stored(addr);
                     return;
                 }
                 if self.clock >= self.vl.due {
@@ -3485,6 +3703,7 @@ impl C64 {
         self.bus.log_pc(self.cpu.pc);
         let i_before = self.cpu.p & INTERRUPT;
         let op = self.cpu.step(&mut self.bus);
+        self.bus.log_op(op);
         self.bus.sync_cias();
         if jammed {
             if !exact {
@@ -3643,7 +3862,7 @@ impl C64 {
     /// read-modify-write instruction (`INC`) writes twice on the real chip, the old value
     /// first, and is logged twice.
     pub fn log_writes(&mut self, addr: u16, len: u32) {
-        let l = self.bus.write_log.get_or_insert_with(|| Box::new(WriteLog { on: [0; 1024], pc: 0, writes: Vec::new() }));
+        let l = self.bus.write_log.get_or_insert_with(|| Box::new(WriteLog { on: [0; 1024], pc: 0, op: 0, chip: None, poked: false, writes: Vec::new(), outside: None }));
         for a in (addr as u32..0x10000).take(len as usize) {
             l.on[(a >> 6) as usize] |= 1 << (a & 63);
         }
@@ -3652,6 +3871,29 @@ impl C64 {
     /// The logged writes since the last call, in order. Logging goes on.
     pub fn take_writes(&mut self) -> Vec<Write> {
         self.bus.write_log.as_mut().map(|l| std::mem::take(&mut l.writes)).unwrap_or_default()
+    }
+
+    /// `log_writes` of everything, and the writes no instruction made as well (`take_outside`).
+    pub(crate) fn log_all_writes(&mut self) {
+        self.log_writes(0, 0x10000);
+        if let Some(l) = &mut self.bus.write_log {
+            l.outside = Some(Vec::new());
+        }
+    }
+
+    pub(crate) fn take_outside(&mut self) -> Vec<Write> {
+        self.bus.write_log.as_mut().and_then(|l| l.outside.as_mut()).map(std::mem::take).unwrap_or_default()
+    }
+
+    /// While writes are logged: the opcode that ran last; the last read of a chip since
+    /// this was asked, address and value; the writes not taken yet, and how many of the
+    /// others.
+    pub(crate) fn ran(&mut self) -> (u8, Option<(u16, u8)>) {
+        self.bus.write_log.as_mut().map_or((0, None), |l| (l.op, l.chip.take()))
+    }
+
+    pub(crate) fn logged(&self) -> (&[Write], usize) {
+        self.bus.write_log.as_ref().map_or((&[], 0), |l| (&l.writes, l.outside.as_ref().map_or(0, Vec::len)))
     }
 
     /// Log no more writes, and forget the ones not taken.
@@ -3972,13 +4214,18 @@ impl C64 {
     /// Draw the current frame and save it as PNG (384×272, NTSC 384×247, as VICE's screenshots).
     /// Never changes machine state.
     pub fn save_png(&mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.png())
+    }
+
+    /// What `save_png` writes.
+    pub fn png(&mut self) -> Vec<u8> {
         self.bus.draw();
         let mut rgb = Vec::with_capacity(self.bus.picture.len() * 3);
         for &c in &self.bus.picture {
             let p = PALETTE[(c & 15) as usize];
             rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
         }
-        std::fs::write(path, png::encode(PIC_W as u32, self.bus.video.picture_height() as u32, &rgb))
+        png::encode(PIC_W as u32, self.bus.video.picture_height() as u32, &rgb)
     }
 }
 
@@ -4037,6 +4284,54 @@ impl C64Bus {
         }
         self.picture = pic;
         (ss, sb)
+    }
+
+    /// What the pixel `x`, `y` of the picture is made of that `draw` would draw now.
+    pub(crate) fn pixel(&self, x: usize, y: usize) -> Option<Pixel> {
+        if x >= PIC_W || y >= self.video.picture_height() {
+            return None;
+        }
+        let lines = self.video.lines_per_frame() as usize;
+        let want = (y + self.video.first_line() as usize) % lines;
+        let now = self.line as usize;
+        let rec_of = |r: usize| if r < now { &self.vl.cur[r] } else { &self.vl.last[r] };
+        let mut probe = crate::vicdraw::Probe::new(x, self.video);
+        // as `draw`, but the line before the wanted one is watched as well
+        let before = if now > 0 { &self.vl.last[lines - 1] } else { &self.vl.cur[lines - 1] };
+        let mut d = Draw::new(before, self.old_vic, self.video);
+        if want == 0 {
+            d.line_watched(lines as u16 - 1, before, None, &mut probe);
+        } else {
+            d.line(lines as u16 - 1, before, None);
+        }
+        for r in 0..want {
+            let last = r + 1 == want;
+            if r == now && r > 0 {
+                let prev = &self.vl.last[r - 1];
+                d.restart(prev);
+                d.line(r as u16 - 1, prev, None);
+            }
+            if last && want == now {
+                break; // the line before comes from the frame before too
+            }
+            if last {
+                d.line_watched(r as u16, rec_of(r), None, &mut probe);
+            } else {
+                d.line(r as u16, rec_of(r), None);
+            }
+        }
+        if want == now && want > 0 {
+            let prev = &self.vl.last[want - 1];
+            d.restart(prev);
+            d.line_watched(want as u16 - 1, prev, None, &mut probe);
+        }
+        probe.next_line();
+        let mut row = [0; PIC_W];
+        d.line_watched(want as u16, rec_of(want), Some(&mut row), &mut probe);
+        let (now, len) = (now as u64, self.video.cycles_per_line());
+        let back = if (want as u64) < now { now - want as u64 } else { now + lines as u64 - want as u64 };
+        let start = (self.clock - self.line_cycle).saturating_sub(back * len);
+        Some(Pixel { line: want as u16, start, color: row[x], seen: probe.found? })
     }
 }
 

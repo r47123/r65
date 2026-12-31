@@ -24,6 +24,7 @@
 
 mod common;
 
+use common::{data_disk, swapper};
 use r65::c64::C64;
 use r65::gcr::{self, GcrDisk};
 
@@ -321,4 +322,164 @@ fn after_a_write_the_drive_runs_vices_circuit_cycle_for_cycle() {
     let (ours, vice) = (drive_trace(&m, loaded), vice_trace("drive_saveload_trace.txt"));
     assert!(ours == vice, "{}", first_difference(&ours, &vice));
     assert_eq!(&m.bus.ram[0x4000..0x4800], &m.bus.ram[0xc000..0xc800]);
+}
+
+fn disks() -> (Vec<u8>, Vec<u8>) {
+    (data_disk(b"DISK A", 0x41), data_disk(b"DISK B", 0x42))
+}
+
+/// SAVE before the change?, ticks, the new disk; at $0903: the clock, the LOAD's carry and
+/// ST; the clock of the drive's last $E853 before.
+type Change = (bool, u8, Option<&'static str>, u64, (bool, u8), u64);
+const CHANGES: [Change; 11] = [
+    (false, 1, Some("b"), 13_202_955, (true, 0x42), 12_075_527),
+    (false, 30, Some("b"), 13_685_931, (true, 0x42), 12_551_437),
+    (false, 60, Some("b"), 21_980_616, (false, 0x40), 21_979_368),
+    (false, 100, Some("b"), 21_774_780, (false, 0x40), 21_773_335),
+    (false, 200, Some("b"), 24_321_712, (false, 0x40), 24_320_464),
+    (true, 40, Some("b"), 12_000_813, (true, 0x42), 10_991_624),
+    (true, 110, Some("b"), 20_248_376, (false, 0x40), 20_247_133),
+    (true, 250, Some("b"), 23_367_472, (false, 0x40), 23_366_267),
+    (false, 1, None, 13_202_955, (true, 0x42), 12_075_527),
+    (false, 60, None, 14_173_875, (true, 0x42), 13_044_498),
+    (false, 200, None, 17_355_601, (true, 0x42), 15_343_534),
+];
+
+/// Changing the disk, against VICE 3.10: stopped at $0900, its monitor did `attach
+/// "b.d64" 8` (or `detach 8`), and the run went on to $0903. `R65_DRIVE_TEST_OUT=DIR`
+/// writes the programs and disks.
+#[test]
+fn changed_disks_are_vices() {
+    let (a, b) = disks();
+    if let Some(dir) = std::env::var_os("R65_DRIVE_TEST_OUT").map(std::path::PathBuf::from) {
+        std::fs::write(dir.join("a.d64"), &a).unwrap();
+        std::fs::write(dir.join("b.d64"), &b).unwrap();
+        for (save, ticks, ..) in CHANGES {
+            std::fs::write(dir.join(format!("{}{ticks}.prg", if save { "s" } else { "l" })), swapper(save, ticks)).unwrap();
+        }
+    }
+    for (save, ticks, to, clock, kept, drive) in CHANGES {
+        let prg = swapper(save, ticks);
+        let Some(mut m) = machine(&a) else { return };
+        let d = m.bus.drive.as_mut().unwrap();
+        d.shelve("b", GcrDisk::from_d64(&b).unwrap());
+        d.watch = vec![0xe853];
+        m.autostart_like_vice(&prg).unwrap();
+        m.run_until_pc(0x0900, 40_000_000).unwrap();
+        m.bus.change_disk(to).unwrap();
+        // a state saved in the middle of the change goes on as the machine does
+        m.run_for(700_000);
+        let state = m.save_state();
+        let mut again = C64::load_state_with(&state, common::roms().unwrap(), &common::drive_rom().unwrap()).unwrap();
+        let at = m.run_until_pc(0x0903, 40_000_000).unwrap();
+        let hit = m.bus.drive.as_ref().unwrap().hits.last().map(|h| h.main_clock).unwrap();
+        let what = format!("save {save}, {ticks} ticks, to {to:?}");
+        let got = (m.bus.ram[0x930] & 1 != 0, m.bus.ram[0x931]);
+        assert_eq!((at, got, hit), (clock, kept, drive), "{what}");
+        assert_eq!(m.bus.ram[0x3000] == 0x42, kept == (false, 0x40), "{what}");
+        assert_eq!(again.run_until_pc(0x0903, 40_000_000).unwrap(), at, "{what}: after load_state");
+        assert_eq!(again.state_hash(), m.state_hash(), "{what}");
+    }
+}
+
+/// What is written on a disk is there when it comes back, and only on that disk.
+#[test]
+fn a_disk_comes_back_as_it_was_left() {
+    let (a, b) = disks();
+    let Some(mut m) = machine(&a) else { return };
+    let d = m.bus.drive.as_mut().unwrap();
+    d.name_disk("a");
+    d.shelve("b", GcrDisk::from_d64(&b).unwrap());
+    m.autostart_like_vice(&swapper(true, 110)).unwrap();
+    m.run_until_pc(0x0900, 40_000_000).unwrap();
+    assert!(m.bus.change_disk(Some("c")).is_err());
+    assert_eq!(m.bus.drive.as_ref().unwrap().disk_name(), "a");
+    m.bus.change_disk(Some("b")).unwrap();
+    m.run_until_pc(0x0903, 40_000_000).unwrap();
+    m.bus.change_disk(None).unwrap();
+    assert!(m.bus.drive.as_mut().unwrap().disk().is_none());
+    m.run_frames(100);
+    m.bus.change_disk(Some("a")).unwrap();
+    m.bus.change_disk(Some("a")).unwrap(); // out and in again
+    let d = m.bus.drive.as_mut().unwrap();
+    let all: Vec<(String, Vec<u8>)> = d.disks().iter().map(|(n, g)| (n.to_string(), g.image.clone())).collect();
+    assert_eq!(all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(all[1].1, b);
+    assert_ne!(all[0].1, a);
+    m.run_frames(100);
+    assert_eq!(m.bus.drive.as_ref().unwrap().disk_name(), "a");
+}
+
+/// Changes at many moments of a SAVE and a LOAD, the head writing, the motor running, one
+/// change on top of another, a reset in between: nothing panics (the tests run with overflow
+/// checks), a state saved right then goes on the same, and no disk gets another's bytes.
+#[test]
+fn a_disk_can_be_changed_at_any_moment() {
+    let (a, b) = disks();
+    let Some(mut m) = machine(&a) else { return };
+    let d = m.bus.drive.as_mut().unwrap();
+    d.name_disk("a");
+    d.shelve("b", GcrDisk::from_d64(&b).unwrap());
+    // the program SAVEs NEW to the disk, then LOADs DATA from it
+    m.autostart_like_vice(&swapper(true, 110)).unwrap();
+    let mut torn = 0;
+    for k in 0..24u64 {
+        let mut n = m.clone();
+        let steps: [Option<&str>; 3] =
+            [[Some("b"), None, Some("a")], [None, None, Some("b")], [Some("a"), Some("a"), Some("b")]][k as usize % 3];
+        for (i, to) in steps.into_iter().enumerate() {
+            n.bus.change_disk(to).unwrap();
+            assert_eq!(n.bus.drive.as_ref().unwrap().disk_name(), to.unwrap_or(""), "{k}");
+            n.run_for([0, 7, 1_000, 599_990, 1_200_010, 1_900_000][(k as usize + i) % 6]);
+            if k % 8 == 7 {
+                n.reset_cpu();
+            }
+        }
+        let state = n.save_state();
+        let mut again = C64::load_state_with(&state, common::roms().unwrap(), &common::drive_rom().unwrap()).unwrap();
+        n.run_for(2_500_000);
+        again.run_for(2_500_000);
+        assert_eq!(again.state_hash(), n.state_hash(), "{k}");
+        let d = n.bus.drive.as_mut().unwrap();
+        let mut names: Vec<&str> = d.disk_list().iter().map(|(n, _)| *n).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b"], "{k}");
+        for (name, g) in d.disks() {
+            let was = if name == "a" { &a } else { &b };
+            // the directory's first sector still has the disk's own name, unless that sector
+            // was the one being written when the disk was pulled
+            let same = g.sector(18, 0)[0x90..0x96] == was[g_offset(18, 0) + 0x90..g_offset(18, 0) + 0x96];
+            torn += !same as u32;
+        }
+        m.run_for(422_239);
+    }
+    assert!(torn <= 2, "{torn} disks without their name");
+}
+
+fn g_offset(track: usize, sector: usize) -> usize {
+    ((1..track).map(gcr::sectors).sum::<usize>() + sector) * 256
+}
+
+/// Looking at the disks, and the order they were laid down in, are no part of the state.
+#[test]
+fn the_shelf_has_no_history() {
+    let (a, b) = disks();
+    let Some(mut m) = machine(&a) else { return };
+    let mut n = m.clone();
+    for (x, names) in [(&mut m, ["x", "c", "b"]), (&mut n, ["b", "x", "c"])] {
+        let d = x.bus.drive.as_mut().unwrap();
+        assert_eq!(d.disk_name(), "");
+        d.name_disk("a");
+        names.iter().for_each(|n| d.shelve(n, GcrDisk::from_d64(&b).unwrap()));
+        d.shelve("c", GcrDisk::from_d64(&a).unwrap()); // again: the new one counts
+    }
+    let h = m.state_hash();
+    assert_eq!(h, n.state_hash());
+    let d = m.bus.drive.as_mut().unwrap();
+    let seen: Vec<(&str, bool)> = d.disks().iter().map(|(n, g)| (*n, g.image == a)).collect();
+    assert_eq!(seen, [("a", true), ("b", false), ("c", true), ("x", false)]);
+    assert_eq!(m.state_hash(), h);
+    let d = m.bus.drive.as_mut().unwrap();
+    d.insert(GcrDisk::from_d64(&b).unwrap());
+    assert_eq!(d.disk_name(), "", "the old one's name went with it");
 }

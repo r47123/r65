@@ -315,10 +315,10 @@ fn ranges_and_counts() {
 
 #[test]
 fn a_script_keeps_the_parts_that_do_nothing() {
-    let d = read(&example("c64.txt").lines().filter(|l| !l.starts_with("input")).collect::<Vec<_>>().join("\n").replace("goal ", "input go: ; / poke won=1 / ; / joy2 up\ngoal "));
+    let d = read(&example("c64.txt").lines().filter(|l| !l.starts_with("input")).collect::<Vec<_>>().join("\n").replace("goal ", "input go: ; / poke $c000=1 / ; / joy2 up\ngoal "));
     let script = d.script(&[0]).unwrap();
     let does: Vec<&str> = script.lines().filter(|l| l.starts_with(['@', '+'])).map(|l| l.split_once(' ').unwrap().1).collect();
-    assert_eq!(does[does.len() - 4..], ["type \"\"", "poke $0022=1", "type \"\"", "joy2 up"], "{script}");
+    assert_eq!(does[does.len() - 4..], ["type \"\"", "poke $c000=1", "type \"\"", "joy2 up"], "{script}");
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn memory_counts_everything_kept() {
 }
 
 #[test]
-fn a_state_that_cant_be_saved_comes_after_a_win_before_it() {
+fn a_state_may_grow() {
     if Roms::find().is_err() {
         return;
     }
@@ -392,5 +392,5 @@ fn a_state_that_cant_be_saved_comes_after_a_win_before_it() {
     let keys = "input later: type \"12345678901\"; poke won=2\n";
     let first = |d: &Description| search(d, &Limits { first: true, ..Limits::default() }, |_, _, _| ()).map(|s| s.end);
     assert_eq!(first(&with(&format!("state won\ninput win: poke won=1\n{keys}"))), Ok(End::FirstGoal));
-    assert!(first(&with(&format!("state won\n{keys}input win: poke won=1\n"))).is_err());
+    assert_eq!(first(&with(&format!("state won\n{keys}input win: poke won=1\n"))), Ok(End::FirstGoal));
 }

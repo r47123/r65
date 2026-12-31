@@ -4,6 +4,9 @@
 //!     explore DESCRIPTION [--first] [--states N] [--memory MB] [--seconds S] [--threads N]
 //!                         [--walks STEPS] [--way FILE] [--script FILE] [--play FILE]
 //!                         [--without ADDR[:N]]...
+//!     explore DESCRIPTION --best [--versions N] [--length STEPS] [--seed N] [--seconds S]
+//!                         [--memory MB] [--threads N] [--script FILE] [--way FILE]
+//!                         [--save-state FILE]
 //!
 //! The program's own code is run, once for every input in every state; no rule is written
 //! twice. The description is a text file, one entry a line, `#` starts a comment:
@@ -18,21 +21,29 @@
 //!     setup   copy map2:220 map   copy FROM:COUNT TO
 //!     play    @"PRESS FIRE" joy2 fire       (c64) an input script up to the start
 //!     start   main_loop:1         (c64) the start: the Nth arrival there
+//!     load    here.state          (c64) or a machine c64run saved (--save-state), in place
+//!                                 of program, play and start
 //!
 //!     step    call tick           (flat) one step calls this routine once, or
 //!     step    call tick until changes px:2 | state > 2 max 600     again and again
 //!     step    to main_loop:4      (c64) runs to the 4th next arrival there
+//!     step    frames 25           (c64) runs 25 frames; `frames 20-30`: by dice (--best)
 //!
 //!     input   left:  poke mv=3; poke fire=0           one line for each thing a player can
 //!     input   jump when jumps > 0: joy2 up / joy2 -   do; ` / `: the step once for each part.
-//!                                 Actions: poke, copy; a=, x=, y=, call (flat); joy1,
-//!                                 joy2, keys as in c64run's input scripts (c64)
+//!                                 The goal or a loss before the last part ends the step
+//!                                 there. Actions: poke, copy; a=, x=, y=, call (flat); joy1,
+//!                                 joy2, keys as in c64run's input scripts (c64). With
+//!     input   a: keys a for 4 / keys - for 10-20      step frames a part can have its own length
 //!     state   px py level_map:220 the bytes that make up a state
 //!     state   auto                (flat) also every other byte that turns out to matter
 //!     ignore  timer sound:8       these don't matter: a promise of yours, only sampled
 //!     goal    event = EV_EXIT & hops >= 1     conditions: = != < <= > >= with & and |; several
 //!     lose    lives = 0           lines: any of them. The right side is a number, a
 //!                                 label's value, or [ADDR] for what stands there
+//!                                 In all of these an address is the RAM's, also under
+//!                                 the chips: $d020 is not the border colour there. Have
+//!                                 the program's own variables in them, not registers
 //!     cycles  100000              one call, or one way to the next arrival, takes at most this
 //!
 //! The answer is about the program as described: these inputs, once per step, from this
@@ -44,6 +55,26 @@
 //! bytes out of `state` on purpose (also of what `auto` finds), to see that happen.
 //! The way to the goal is always played through like that before it is shown or written.
 //!
+//! --best is for programs with too many states to see them all. It tries versions: each goes on
+//! from a kept moment with inputs by dice, --length steps far (20), and leaves the best moments
+//! for the next ones. The first to reach the goal ends it, else --seconds (60) or --versions.
+//! It wants no state line, but says what is good:
+//!
+//!     score   100*bolts + 10*tries - abs(px - 20)     a name is what stands there, [ADDR] too;
+//!     score   -500 when poisoned > 0      also sum(A:N), word(LOW), bcd(HIGH:N), min(..), max(..),
+//!                                 / by a number; several lines are added up
+//!     keep    room, px/8          one moment is kept of each kind, the best; the kinds are the
+//!                                 different values here. Without the line: one for each score
+//!     lose    lives = 0           a moment worth nothing: the version ends there. The report
+//!                                 counts each reason, also those of one line with |
+//!
+//! What the score leaves out gets sacrificed: a companion, the time, the last torch. If most
+//! versions end alike, better inputs or a better start help more than more versions.
+//! The way found is played from the start in one go and compared at every moment a version
+//! went on from. A goal not found proves nothing. Without the goal, --script, --way and
+//! --save-state write the best moment so far. The same --seed gives the same way with any
+//! number of threads, unless the time ends it.
+//!
 //! --first stops at the first way to the goal, a shortest one. --way FILE writes it, an
 //! input's name a line; --script FILE as an input script for c64run (c64 only); --play FILE
 //! searches nothing and plays such a list of names. Limits: --states (20 million), --memory
@@ -51,11 +82,16 @@
 //! --threads (2) changes only the time.
 //!
 //! Exit status: 0 the goal can be reached, 1 it can't, 3 not finished (or --play ended short of
-//! the goal), 4 the description leaves something out that matters, 2 an error.
+//! the goal), 4 the description leaves something out that matters (--best: the way played again
+//! ended elsewhere), 2 an error.
 
-use r65::explore::{Description, End, Kind, Limits, Miss, Search, Walked, complete, search};
+use r65::explore::{
+    BestLimits, Description, End, Kind, Limits, Miss, Search, Walked, best, complete, search,
+};
 use std::process::ExitCode;
 use std::time::Instant;
+
+use r65::files;
 
 const HELP: &str = include_str!("explore.rs");
 
@@ -88,23 +124,50 @@ fn reader(d: &Description, pc: Option<u16>) -> String {
     pc.map_or("the conditions here".into(), |a| d.name(a))
 }
 
+/// A description or a way: 16 MB are far more than one has.
+fn read(file: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    files::open(file.as_ref(), "").and_then(|f| f.take(16_000_001).read_to_string(&mut text)).map_err(|e| format!("{file}: {e}"))?;
+    if text.len() > 16_000_000 { Err(format!("{file}: more than 16000000 bytes, too big")) } else { Ok(text) }
+}
+
 fn run() -> Result<u8, String> {
     let mut limits = Limits::default();
     let (mut file, mut way_file, mut script, mut play) = (None, None, None, None);
     let mut walks = None;
     let mut without = vec![];
-    let mut args = std::env::args().skip(1);
+    let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
+    let mut args = args.map_err(|a| format!("not readable as text: {}", a.to_string_lossy()))?.into_iter();
+    let (mut try_best, mut save_state, mut bl) = (false, None, BestLimits::default());
+    let (mut only_best, mut only_all) = (None, None);
     while let Some(a) = args.next() {
-        let mut next = || args.next().ok_or(format!("{a} wants a value"));
+        match a.as_str() {
+            "--versions" | "--length" | "--seed" | "--save-state" => only_best = Some(a.clone()),
+            "--first" | "--states" | "--walks" | "--play" | "--without" => only_all = Some(a.clone()),
+            _ => {}
+        }
+        // (not the next option: `--way --first` is a forgotten file name)
+        let option = |v: &str| v == "-h" || v.len() > 2 && v.starts_with("--") && v[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        let mut next = || match args.next() {
+            Some(v) if option(&v) => Err(format!("{a} wants a value, not the option {v}")),
+            v => v.filter(|v| !v.is_empty()).ok_or(format!("{a} wants a value")),
+        };
         let number = |v: String| v.replace(['_', ','], "").parse::<u64>().map_err(|_| format!("{a}: no number: {v}"));
+        let some = |n: u64| if n == 0 { Err(format!("{a}: at least 1")) } else { Ok(n) };
         match a.as_str() {
             "--help" | "-h" => {
                 print!("{}", help());
                 return Ok(0);
             }
+            "--best" => try_best = true,
+            "--versions" => bl.versions = some(number(next()?)?)?,
+            "--length" => bl.length = some(number(next()?)?)?.min(1_000_000) as u32,
+            "--seed" => bl.seed = number(next()?)?,
+            "--save-state" => save_state = Some(next()?),
             "--first" => limits.first = true,
-            "--states" => limits.states = number(next()?)?.max(1) as usize,
-            "--memory" => limits.memory = (number(next()?)? as usize) << 20,
+            "--states" => limits.states = some(number(next()?)?)? as usize,
+            "--memory" => limits.memory = number(next()?)?.checked_mul(1 << 20).and_then(|n| usize::try_from(n).ok()).ok_or("--memory: too many")?,
             "--seconds" => limits.seconds = number(next()?)? as f64,
             "--threads" => limits.threads = number(next()?)?.clamp(1, 256) as usize,
             "--walks" => walks = Some(number(next()?)?),
@@ -117,16 +180,43 @@ fn run() -> Result<u8, String> {
             _ => return Err(format!("a second description: {a}")),
         }
     }
+    match (try_best, &only_best, &only_all) {
+        (false, Some(o), _) => return Err(format!("{o} works with --best only")),
+        (true, _, Some(o)) => return Err(format!("{o} and --best don't go together")),
+        _ => {}
+    }
     let file = file.ok_or("no description file (--help)")?;
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let text = read(&file)?;
+    // no two results into one file, and none over what is read
+    let results: Vec<String> = [&way_file, &script, &save_state].into_iter().flatten().filter(|_| play.is_none()).cloned().collect();
+    for (i, p) in results.iter().enumerate() {
+        if results[..i].iter().any(|q| files::same_place(p.as_ref(), q.as_ref())) {
+            return Err(format!("two results would both be written to {p}"));
+        }
+    }
     let folder = std::path::Path::new(&file).parent().unwrap_or(std::path::Path::new(""));
     let mut d = Description::parse(&text, folder).map_err(|e| format!("{file}: {e}"))?;
+    // (`files::write` looks once more as they are written)
+    for p in &results {
+        if let Some(f) = files::used(p.as_ref(), "") {
+            return Err(format!("{p} is the description or a file it names ({})", f.display()));
+        }
+    }
     for w in &without {
         d.forget(w).map_err(|e| format!("--without: {e}"))?;
     }
 
+    if try_best {
+        if limits.seconds.is_finite() {
+            bl.seconds = limits.seconds;
+        } else if bl.versions != u64::MAX {
+            bl.seconds = f64::INFINITY;
+        }
+        (bl.memory, bl.threads) = (limits.memory, limits.threads);
+        return the_best(&d, &bl, way_file, script, save_state);
+    }
     if let Some(p) = play {
-        let text = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+        let text = read(&p)?;
         let all = d.input_names();
         let way: Vec<usize> = text
             .split_whitespace()
@@ -192,11 +282,11 @@ fn run() -> Result<u8, String> {
         let all = d.input_names();
         if let Some(f) = &way_file {
             let text: String = way.iter().map(|&i| all[i].to_string() + "\n").collect();
-            std::fs::write(f, text).map_err(|e| format!("{f}: {e}"))?;
+            files::write(f.as_ref(), "", text.as_bytes()).map_err(|e| format!("{f}: {e}"))?;
         }
         if let Some(f) = &script {
             let text = d.script(&way).ok_or("--script works for: machine c64, with plain pokes")?;
-            std::fs::write(f, text).map_err(|e| format!("{f}: {e}"))?;
+            files::write(f.as_ref(), "", text.as_bytes()).map_err(|e| format!("{f}: {e}"))?;
         }
     } else if complete && !sure {
         println!("no way to the goal found, but the description leaves something out (below): there may be one");
@@ -275,6 +365,56 @@ fn run() -> Result<u8, String> {
         (None, true) if open.is_empty() => 1,
         _ => 3,
     })
+}
+
+fn the_best(
+    d: &Description, limits: &BestLimits, way_file: Option<String>, script: Option<String>, save_state: Option<String>,
+) -> Result<u8, String> {
+    if script.is_some() && d.is_flat() {
+        return Err("--script works for: machine c64".into());
+    }
+    if way_file.is_some() && d.has_ranges() {
+        return Err("--way knows no lengths by dice (N-M frames): take --script".into());
+    }
+    let mut told = Instant::now();
+    let b = best(d, limits, |versions, steps, score, kept| {
+        if told.elapsed().as_secs() >= 5 {
+            told = Instant::now();
+            eprintln!("… {}, {}, best score {score}, {} kept", many(versions as usize, "version"), many(steps as usize, "step"), many(kept, "moment"));
+        }
+    })?;
+    println!(
+        "tried {} with {} in {:.1} s, {} kept",
+        many(b.versions as usize, "version"), many(b.steps as usize, "step"), b.seconds, many(b.kept, "moment"),
+    );
+    let ends: Vec<String> = b.ends.iter().take(8).map(|(why, n)| format!("{n} × {why}")).collect();
+    println!("how they ended: {}{}", ends.join("; "), if b.ends.len() > 8 { "; …" } else { "" });
+    let way = b.way();
+    let frames = if d.is_flat() { String::new() } else { format!(", {}", many(b.frames() as usize, "frame")) };
+    let what = if b.goal { "the goal is reached".to_string() } else { format!("NOT REACHED when {} ran out (that proves nothing); the best moment", b.stopped) };
+    let inputs: Vec<usize> = way.iter().map(|t| t.input).collect();
+    let r = b.replay()?;
+    if r.same < r.of {
+        println!("the search found a way with score {}, {}{frames}:", b.score, many(way.len(), "step"));
+        println!("  {}", names(d, &inputs));
+        println!("PLAYED AGAIN FROM THE START IT GOES ELSEWHERE: the same at {} of {}. Nothing is written", many(r.same, "moment"), r.of);
+        return Ok(4);
+    }
+    println!("{what}: score {}, {}{frames}:", b.score, many(way.len(), "step"));
+    println!("  {}", names(d, &inputs));
+    println!("played again from the start in one go: the same{}", if r.of > 1 { format!(" at all {}", many(r.of, "moment")) } else { String::new() });
+    if let Some(f) = script {
+        let text = b.script().ok_or("the way can't be said as an input script")?;
+        files::write(&f.as_ref(), "", text.as_bytes()).map_err(|e| format!("{f}: {e}"))?;
+    }
+    if let Some(f) = way_file {
+        let all = d.input_names();
+        files::write(&f.as_ref(), "", inputs.iter().map(|&i| all[i].to_string() + "\n").collect::<String>().as_bytes()).map_err(|e| format!("{f}: {e}"))?;
+    }
+    if let Some(f) = save_state {
+        files::write(&f.as_ref(), "", &b.state()).map_err(|e| format!("{f}: {e}"))?;
+    }
+    Ok(if b.goal { 0 } else { 3 })
 }
 
 fn report_miss(d: &Description, m: &Miss) {

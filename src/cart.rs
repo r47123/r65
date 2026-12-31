@@ -263,6 +263,10 @@ impl Cart {
         })
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.low.len() + self.high.len() + self.ram.len()
+    }
+
     /// The CPU reads `addr`: as `peek`, but a flash chip that is busy answers for itself.
     pub(crate) fn read(&mut self, addr: u16, under: u8, clock: u64) -> Option<u8> {
         let v = self.peek(addr, under);
@@ -363,6 +367,11 @@ impl Cart {
             Isepic if second => Some(self.ram[b << 8 | a]),
             _ => None,
         }
+    }
+
+    /// Can it answer a read of $DF00-$DFFF (`io_peek`)?
+    pub(crate) fn answers_df00(&self) -> bool {
+        matches!(self.kind, ActionReplay | AtomicPower | RetroReplay | NordicReplay | EasyFlash | RamCart | Isepic)
     }
 
     /// The page of its RAM that a RAM disk shows in the I/O area.

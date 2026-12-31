@@ -156,6 +156,12 @@ impl GcrDisk {
         }
     }
 
+    /// What a copy of it takes in memory, about.
+    pub(crate) fn bytes(&self) -> usize {
+        let pulses: usize = self.pulses.iter().map(|p| size_of_val(&p[..])).sum();
+        self.image.len() + self.tracks.iter().map(Vec::len).sum::<usize>() + pulses
+    }
+
     /// The GCR tracks of a .g64, as VICE's `fsimage_read_gcr_image` takes them: their length
     /// alone gives their density (the speed zones in the file are not looked at), and a
     /// half-track the image has no data for reads as $55.

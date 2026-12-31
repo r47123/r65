@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.4.0
+
+Ask a run backwards, keep the best of many versions, go on from a saved machine, and change
+disks. Behaviour changes are marked **changed**.
+
+New:
+- `c64back` takes a run of `c64run` and answers questions about the way there: which
+  instruction wrote this byte, where the value came from, what this pixel is made of and
+  who put it there, what is on the stack. By command, `-c "pixel 100,50; from #1"` or
+  `--json`; as a library, `r65::back` (new: its names may still change).
+- `explore --best` tries many versions from the best moments it has kept, for programs with
+  too many states to see them all. The way it finds is an input script, played again from
+  the start and compared. It is the best found, not a proof that there is no better one.
+- `explore` descriptions can start from a saved machine (`load FILE`) and step by frames
+  (`step frames N`), also in the complete search.
+- `c64run --save-state FILE` and `--load-state FILE`: go on from a saved machine, exactly as
+  the first run would have.
+- `disk FILE` and `disk -` in an input script change the disk while the program runs, with
+  VICE's delays; `--disks-out DIR` writes every disk of the run.
+- Library: `C64::png` gives the picture `save_png` writes as bytes.
+
+Fixed:
+- `--disk-out` has what the head was still writing when the run ended.
+- `@read` in an input script counts the CPU's reads only, not those of a RAM expansion's
+  transfer; two `@read` lines can both happen in one instruction; one that happens in the
+  run's last instruction is reported so.
+- `--input-log` has what was put in just before the run ended at its last `--until-text`.
+- `--disk` without a program, and `--profile`, read their file once (it can be a pipe).
+- `explore` finds the goal, and what loses, also between the parts of an input
+  (`joy2 fire / joy2 -`); inputs that write VIC registers no longer end a search of the whole
+  C64; `type "READY for 1"` and `a=3` are read as they should be.
+- The help's `\&` for `--expect-text` was printed with one backslash too many.
+
+Changed:
+- **changed:** saved states have a new format (6). States of 0.3.1 and older are refused with
+  a sentence; make them again. Files over 256 MB are refused too.
+- **changed:** a `save_state` during a sound recording keeps the recorder's filter, and the
+  loaded machine records on.
+- **changed:** `r65::c64::Write` has three more fields: `dma` (a transfer of the RAM expansion
+  wrote), `poked` (one that a poke into the expansion's registers started) and `stored` (false
+  where a cartridge or the expansion took it); `--watch` says the first and the last.
+  A transfer's write to $00 or $01 is one to the RAM there, no longer to the processor's port.
+- **changed:** `r65::input::Action` has a new variant, `Disk`: a `match` over all of them needs
+  it. A script with such lines needs `Script::read_disks` before the first step.
+- **changed:** `state_hash` and `state_diff` take the ROMs in: other numbers than in 0.3.1, and
+  two machines with different ROMs are different.
+- **changed:** a result is not written over a file that the run reads (its program, disks,
+  scripts, labels …), nor over another result: refused before the run, or at the latest as
+  it is written. Two may be named on purpose: the only disk with `--disk-out`, the loaded
+  state with `--save-state`. `explore` does the same for its description and the files that
+  names.
+- **changed:** `--ntsc` together with `--ntsc-old`, input scripts of more than 16 MB together,
+  and labels and descriptions of more than 16 MB are refused.
+- **changed:** `explore` refuses an address past $FFFF (`have+4294967295` was taken round the
+  end), an option where a file name should be, and `--memory` past what a number holds.
+
 ## 0.3.1
 
 Documentation and examples; the emulator, `c64run`, `explore` and the library are those of 0.3.0.

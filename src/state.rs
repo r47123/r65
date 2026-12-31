@@ -12,6 +12,10 @@ use crate::drive1541::Drive1541;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+/// What a saved state can be large: a 16 MB RAM expansion, a cartridge, and room for 200
+/// disks beside the drive.
+pub const MAX_BYTES: u64 = 256_000_000;
+
 /// Goes through a machine's fields in order: copies them out, puts saved ones in, or notes
 /// where each one lies in the saved bytes.
 pub(crate) struct Walker<'a> {
@@ -182,7 +186,7 @@ macro_rules! numbers {
         }
     })* };
 }
-numbers!(u16 u32 u64 u128 i32 i64 f32);
+numbers!(u16 u32 u64 u128 i16 i32 i64 f32);
 
 impl Walk for usize {
     fn walk(&mut self, w: &mut Walker) {
@@ -215,16 +219,35 @@ impl<T: Walk> Walk for Box<T> {
 impl<T: Walk + Default + Clone> Walk for Vec<T> {
     fn walk(&mut self, w: &mut Walker) {
         let n = w.len(self.len());
-        if w.loading() {
-            self.resize(n, T::default());
+        if !w.loading() {
+            return T::walk_slice(self, w);
         }
+        // little by little: an element can be larger than its bytes, and a wrong length ends
+        // where the bytes do
+        self.truncate(n);
         T::walk_slice(self, w);
+        while self.len() < n && w.error.is_none() {
+            let from = self.len();
+            self.resize(n.min(from + 0x10000 / size_of::<T>().max(1) + 1), T::default());
+            T::walk_slice(&mut self[from..], w);
+        }
     }
 }
 
 impl<T: Walk> Walk for [T] {
     fn walk(&mut self, w: &mut Walker) {
         T::walk_slice(self, w);
+    }
+}
+
+impl Walk for String {
+    fn walk(&mut self, w: &mut Walker) {
+        let mut b = std::mem::take(self).into_bytes();
+        b.walk(w);
+        *self = String::from_utf8(b).unwrap_or_else(|_| {
+            w.fail("a name that is no text");
+            String::new()
+        });
     }
 }
 
@@ -366,7 +389,7 @@ pub(crate) fn diff(a: Walker, b: Walker) -> Vec<Difference> {
 
 const MAGIC: &[u8; 8] = b"r65state";
 /// Goes up when the saved fields change (the test `the_format_has_its_number` notices).
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 6;
 
 impl C64 {
     /// All fields but the drive's ROM (a loaded drive needs one to begin with).
@@ -405,17 +428,18 @@ impl C64 {
     /// LOAD).
     ///
     /// Not in it: the ROMs (only a checksum), what tools collect (`watch`, `hits`, the
-    /// write and SID logs, an input script's waits) and a sound recording. The bytes are
-    /// for the r65 that wrote them: another version may refuse them.
+    /// write and SID logs, an input script's waits). Of a sound recording (`Sid::start_audio`)
+    /// the state of filter and resampler is in it, not the samples so far: the loaded
+    /// machine's recording begins empty, and its samples are the ones that follow here. The
+    /// bytes are for the r65 that wrote them: another version may refuse them.
     ///
     /// (`&mut` because one list of fields serves saving and loading; nothing changes.)
     pub fn save_state(&mut self) -> Vec<u8> {
         let mut w = Walker::save();
         w.out.extend_from_slice(MAGIC);
         w.out.extend_from_slice(&FORMAT.to_le_bytes());
-        w.out.extend_from_slice(&self.rom_hash().to_le_bytes());
-        let drive = self.bus.drive.as_ref().map_or(0, |d| hash(d.rom()));
-        w.out.extend_from_slice(&drive.to_le_bytes());
+        self.rom_hashes().iter().for_each(|r| w.out.extend_from_slice(&r.to_le_bytes()));
+        self.settle(); // a recording has all its samples up to now
         self.walk_state(&mut w, None);
         let sum = hash(&w.out);
         w.out.extend_from_slice(&sum.to_le_bytes());
@@ -493,13 +517,21 @@ impl C64 {
     /// A number for the whole state: two machines with the same one will run on the same.
     /// The clock, the frame and the disk are in it, so the same place of a game at another
     /// time has another; not in it are the counters only tools read (`instructions`,
-    /// `undocumented`, `stolen`, `sid_writes`, which voices were heard). For telling states
+    /// `undocumented`, `stolen`, `sid_writes`, which voices were heard) and the sound recorder,
+    /// though a saved state has its filter. For telling states
     /// apart, not for security; stable within one r65 version.
     pub fn state_hash(&mut self) -> u128 {
         self.settle();
         let mut w = Walker::hashed();
         self.walk_state(&mut w, None);
+        let roms = self.rom_hashes();
+        w.out.extend(roms.iter().flat_map(|r| r.to_le_bytes()));
         hash(&w.out)
+    }
+
+    /// The checksums of the C64's ROMs and the drive's (0: no drive).
+    fn rom_hashes(&self) -> [u128; 2] {
+        [self.rom_hash(), self.bus.drive.as_ref().map_or(0, |d| hash(d.rom()))]
     }
 
     /// Where this machine and another differ, field by field, neighbouring bytes of an
@@ -511,7 +543,15 @@ impl C64 {
             m.walk_state(&mut w, None);
             w
         };
-        diff(list(self), list(other))
+        let mut v = diff(list(self), list(other));
+        // (of ROMs only that they differ: 8 bytes of their checksums)
+        for (name, (x, y)) in ["roms", "drive.rom"].iter().zip(self.rom_hashes().iter().zip(other.rom_hashes())) {
+            if *x != y && (*x != 0 && y != 0) {
+                let part = |v: u128| v.to_le_bytes()[..8].to_vec();
+                v.push(Difference { name: name.to_string(), at: None, here: part(*x), there: part(y) });
+            }
+        }
+        v
     }
 }
 
@@ -529,7 +569,37 @@ mod tests {
         let mut w = Walker { machine_only: false, ..Walker::list() };
         m.walk_state(&mut w, None);
         let fields: String = w.leaves.unwrap().iter().map(|l| format!("{} {}\n", l.path, l.to - l.from)).collect();
-        assert_eq!((FORMAT, format!("{:x}", hash(fields.as_bytes()))), (4, "2904212f4395872402d03caa141b11c5".to_string()));
+        assert_eq!((FORMAT, format!("{:x}", hash(fields.as_bytes()))), (6, "cf3126c5d5e1bc4ed89b40ce8ed580ef".to_string()));
+    }
+
+    /// A list whose length is made up takes no more memory than its bytes say.
+    #[test]
+    fn a_list_grows_with_its_bytes() {
+        let mut bytes = 200_000u64.to_le_bytes().to_vec();
+        bytes.resize(200_008, 1);
+        let mut w = Walker { input: Some(&bytes), ..Walker::list() };
+        let mut v: Vec<Big> = vec![];
+        v.walk(&mut w);
+        assert!(w.error.is_some() && v.capacity() < 100, "{}", v.capacity());
+        let mut w = Walker { input: Some(&bytes), ..Walker::list() };
+        let mut v = vec![7u8; 5];
+        v.walk(&mut w);
+        assert!(w.error.is_none() && v.len() == 200_000 && v.iter().all(|&b| b == 1));
+    }
+
+    #[derive(Clone)]
+    struct Big([u8; 100_000]);
+
+    impl Default for Big {
+        fn default() -> Self {
+            Big([0; 100_000])
+        }
+    }
+
+    impl Walk for Big {
+        fn walk(&mut self, w: &mut Walker) {
+            self.0.walk(w);
+        }
     }
 
     #[test]

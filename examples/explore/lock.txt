@@ -1,0 +1,10 @@
+	half	= $21
+	hand	= $20
+	main_loop	= $82a	; unused
+	places	= $87c	; ?
+	wait	= $81c
+	tries	= $23
+	bolts	= $22
+	start	= $80d	; unused
+	show	= $866	; ?
+	firing	= $24

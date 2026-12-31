@@ -367,6 +367,31 @@ fn differences_are_named() {
     assert_eq!((n.state_hash(), m.state_diff(&mut n)), (h, vec![]));
 }
 
+/// Other ROMs make another machine, though all it holds is the same.
+#[test]
+fn the_roms_belong_to_the_state() {
+    let with = |op: u8| {
+        let mut kernal = vec![0u8; 0x2000];
+        (kernal[0], kernal[0x1ffc], kernal[0x1ffd]) = (op, 0x00, 0xe0);
+        C64::new(Roms::new(&kernal, &[0; 0x2000], &[0; 0x1000]).unwrap())
+    };
+    let (mut a, mut b) = (with(0xea), with(0xe8));
+    assert_ne!(a.state_hash(), b.state_hash());
+    let d = a.state_diff(&mut b);
+    assert!(d.len() == 1 && d[0].name == "roms", "{d:?}");
+    assert_eq!(a.state_diff(&mut with(0xea)), []);
+}
+
+/// A script that takes the disk out needs a drive as much as one that puts one in.
+#[test]
+fn no_disk_change_without_a_drive() {
+    let mut m = C64::new(Roms::new(&[0; 0x2000], &[0; 0x2000], &[0; 0x1000]).unwrap());
+    for t in ["0 disk -", "0 disk x.d64"] {
+        let e = Script::parse(t).unwrap().read_disks(&mut m, None, |_| Ok(Vec::new()));
+        assert!(e.is_err_and(|e| e.contains("needs a drive")));
+    }
+}
+
 /// A tool that looks at the sound now and then must not make two equal machines different.
 #[test]
 fn looking_at_the_sid_changes_no_hash() {
@@ -439,6 +464,31 @@ fn a_script_waits_for_a_read_and_an_arrival() {
     b.run_to_next(0x0818, 3 * CYCLES_PER_FRAME).unwrap();
     s.poll(&mut b);
     assert!(s.done() && b.bus.joy2 == 0xef);
+}
+
+/// `run_until` stops right after the read: it has happened, and in pieces the run is the same.
+#[test]
+fn a_script_stops_for_a_look() {
+    let Some(m) = running() else { return };
+    let text = "@read:$dc00:3 joy2 fire\n+0 poke $c000=7\n+1 joy2 up\n@read:$dc00:2 poke $c001=8\n+0 poke $c002=9";
+    let end = m.bus.clock + 8 * CYCLES_PER_FRAME;
+    let mut a = m.clone();
+    let mut s = Script::parse(text).unwrap();
+    s.run_until(&mut a, end);
+    assert!(s.done());
+    let mut b = m.clone();
+    let mut t = Script::parse(text).unwrap();
+    while b.bus.clock < end {
+        let (now, then) = (b.bus.clock + 1, b.bus.joy2);
+        t.run_until(&mut b, now);
+        if then == 0xff && b.bus.joy2 != 0xff {
+            assert_eq!((t.happened().len(), t.waiting()), (1, Some("@read:$dc00:2")));
+        }
+    }
+    assert!(t.done() && b.state_hash() == a.state_hash());
+    assert_eq!(a.bus.ram[0xc000..0xc003], [7, 8, 9]);
+    let of = |s: &Script| s.happened().iter().map(|h| (h.what.clone(), h.frame, h.clock)).collect::<Vec<_>>();
+    assert_eq!(of(&s), of(&t));
 }
 
 #[test]
